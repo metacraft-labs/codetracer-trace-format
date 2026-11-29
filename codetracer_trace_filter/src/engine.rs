@@ -613,6 +613,99 @@ action = "redact"
         assert_eq!(policy.decide(ValueKind::Arg, "password"), ValueAction::Redact);
     }
 
+    /// Two filter files, loaded in chain order, both under one project's
+    /// `.codetracer/`. Returns the classified `password` argument decision
+    /// together with the resolution's exec decision and matched source.
+    fn classify_password_through_chain(bodies: &[&str]) -> (ValueAction, ExecDecision, Option<usize>) {
+        let temp = tempdir().expect("tempdir");
+        let codetracer_dir = temp.path().join(".codetracer");
+        fs::create_dir(&codetracer_dir).expect("create .codetracer");
+        let mut paths = Vec::new();
+        for (index, body) in bodies.iter().enumerate() {
+            let path = codetracer_dir.join(format!("filter-{index}.toml"));
+            fs::write(&path, format!("[meta]\nname = \"chain-{index}\"\nversion = 1\n\n{}\n", body.trim())).expect("write filter");
+            paths.push(path);
+        }
+        let config = TraceFilterConfig::from_paths(&paths).expect("config");
+        let file_path = temp.path().join("app").join("auth.py");
+        fs::create_dir_all(file_path.parent().unwrap()).expect("create app dir");
+        fs::File::create(&file_path).expect("create file");
+
+        let classifier = Classifier::new(config);
+        let filename = file_path.to_string_lossy().into_owned();
+        let resolution = classifier.classify(&ScopeQuery::new(&filename).with_qualname("login").with_module_hint("app.auth"));
+        (
+            resolution.value_policy().decide(ValueKind::Arg, "password"),
+            resolution.exec(),
+            resolution.matched_rule_source(),
+        )
+    }
+
+    /// A builtin-style filter that traces `app.auth` and redacts its
+    /// `password` argument (Trace-Filters.md §5: the builtin default
+    /// "redacts common secret names").
+    const REDACTING_BUILTIN: &str = r#"
+[scope]
+default_exec = "trace"
+default_value_action = "allow"
+
+[[scope.rules]]
+selector = "pkg:app.auth"
+exec = "trace"
+
+[[scope.rules.value_patterns]]
+selector = "arg:literal:password"
+action = "redact"
+"#;
+
+    /// A later (project) filter whose only rule for the same scope sets
+    /// `exec` and says nothing about values.
+    const EXEC_ONLY_PROJECT: &str = r#"
+[scope]
+default_exec = "trace"
+default_value_action = "allow"
+
+[[scope.rules]]
+selector = "pkg:app.auth"
+exec = "trace"
+"#;
+
+    #[test]
+    fn control_builtin_redaction_alone_redacts_the_secret() {
+        let (password, exec, source) = classify_password_through_chain(&[REDACTING_BUILTIN]);
+        assert_eq!(exec, ExecDecision::Trace);
+        assert_eq!(source, Some(0));
+        assert_eq!(password, ValueAction::Redact);
+    }
+
+    // EXPECTED FAILURE (strict). Trace-Filters.md does not say how the value
+    // policies of several matching rules compose (codetracer-trace-format-spec
+    // issue `2026-11-29-a-later-filters-exec-only-rule-drops-an-earlier-filters-redaction-patterns.md`).
+    // `classify` replaces the value patterns with those of each later matching
+    // rule, including one that has none, so the builtin's redaction is lost.
+    // The assertion below is the property the issue proposes: a later filter
+    // that only traces the same scope must not stop the redaction.
+    //
+    // `should_panic` is pinned to the unique message of that one assertion,
+    // so the test stays green only while the defect is present:
+    // * fixed: nothing panics, and libtest fails it ("did not panic");
+    // * fixture broken: the panic message differs, and libtest fails it.
+    // When the issue is fixed, remove `should_panic` and keep the assertion.
+    #[test]
+    #[should_panic(expected = "DEFECT STILL PRESENT: a later exec-only rule relaxed an earlier filter's redaction")]
+    fn expected_failure_a_later_exec_only_rule_keeps_an_earlier_redaction() {
+        let (password, exec, source) = classify_password_through_chain(&[REDACTING_BUILTIN, EXEC_ONLY_PROJECT]);
+        // Fixture: the project rule matched last and traces the scope.
+        assert_eq!(exec, ExecDecision::Trace, "fixture: the composed chain traces app.auth");
+        assert_eq!(source, Some(1), "fixture: the project filter's rule matched last");
+        // The property.
+        assert_eq!(
+            password,
+            ValueAction::Redact,
+            "DEFECT STILL PRESENT: a later exec-only rule relaxed an earlier filter's redaction"
+        );
+    }
+
     #[test]
     fn file_selector_matches_relative_path() {
         let (_tmp, config, file_path) = config_for_body(

@@ -13,11 +13,11 @@ mod cli {
     use std::process;
 
     use codetracer_ctfs::trace_storage::{
-        materialized_artifact_set, parse_materialized_language, CodetracerCiSenderBackend, CodetracerCiSenderConfig, CtfsShard, DataState,
-        DirectStorageTransport, EnterpriseLeaseChecker, FinalizeState, HttpDirectStorageTransport, HttpEnterpriseLeaseChecker, LifecycleState,
-        ManagedFinalizeRequest, ManagedTraceSender, ManagedUploadKind, ManagedUploadObject, PlacedObject, Placement, ReplayStart, ReplicationState,
-        RetryState, ServiceIdentity, ShardedCtfsSegment, StorageMode, StoragePool, StoragePoolPurpose, StorageServer, TraceSource,
-        TraceStorageConfig, TraceStorageManifest, UploadState, TRACE_STORAGE_SCHEMA,
+        direct_storage_file_object_key, file_object_digest, materialized_artifact_set, parse_materialized_language, CodetracerCiSenderBackend,
+        CodetracerCiSenderConfig, CtfsShard, DataState, DirectStorageTransport, EnterpriseLeaseChecker, FinalizeState, HttpDirectStorageTransport,
+        HttpEnterpriseLeaseChecker, LifecycleState, ManagedFinalizeRequest, ManagedTraceSender, ManagedUploadKind, ManagedUploadObject, PlacedObject,
+        Placement, ReplayStart, ReplicationState, RetryState, ServiceIdentity, ShardedCtfsSegment, StorageMode, StoragePool, StoragePoolPurpose,
+        StorageServer, TraceSource, TraceStorageConfig, TraceStorageManifest, UploadState, TRACE_STORAGE_SCHEMA,
     };
 
     pub fn main() {
@@ -95,6 +95,17 @@ mod cli {
     /// split completes. Exists so the Nim recorder does not duplicate Rust
     /// direct-storage logic — it reuses the shared CTFS sender, transport, and
     /// lease-checker primitives wholesale.
+    ///
+    /// Each `--file-object <path>` is one of the recording's file objects: a
+    /// whole file its replay maps, which its slices name by content hash only.
+    /// The recorder writes them (verified against the recorded hash and size)
+    /// at `<staging>/cas/files/<2 hex>/<32 hex>`, so the path's last four
+    /// components name the object. Each is stored once per recording, on the
+    /// ctfs pool's first storage server, at its relative path below the
+    /// upload's slice prefix ([`direct_storage_file_object_key`]), and named
+    /// in the manifest's `source.file_objects` and the finalize's
+    /// `fileObjects`, so a reader can write it beside the slice it copies and
+    /// the slice replays where the recorded files are not readable.
     fn run_direct_mcr_finalize(argv: Vec<String>) -> Result<(), String> {
         let mut iter = argv.into_iter();
         let mut storage_config_path = String::new();
@@ -102,6 +113,7 @@ mod cli {
         let mut object_key_prefix = String::new();
         let mut idempotency_key = String::new();
         let mut slice_paths: Vec<String> = Vec::new();
+        let mut file_object_paths: Vec<String> = Vec::new();
 
         while let Some(arg) = iter.next() {
             match arg.as_str() {
@@ -110,6 +122,7 @@ mod cli {
                 "--object-key-prefix" => object_key_prefix = iter.next().ok_or_else(usage)?,
                 "--idempotency-key" => idempotency_key = iter.next().ok_or_else(usage)?,
                 "--slice" => slice_paths.push(iter.next().ok_or_else(usage)?),
+                "--file-object" => file_object_paths.push(iter.next().ok_or_else(usage)?),
                 _ => return Err(format!("unknown argument: {arg}\n{}", usage())),
             }
         }
@@ -128,6 +141,18 @@ mod cli {
         }
         if slice_paths.is_empty() {
             return Err("at least one --slice <path> is required".to_string());
+        }
+        // Refuse a malformed file object before the lease is taken or any byte
+        // is stored: a recording finalized without one of its file objects
+        // would not replay where its files are not readable.
+        let mut file_object_digests: Vec<String> = Vec::with_capacity(file_object_paths.len());
+        for path in &file_object_paths {
+            let digest = file_object_digest(&path.replace('\\', "/"))
+                .ok_or_else(|| format!("--file-object must name a path ending in cas/files/<2 hex>/<32 hex>: {path}"))?;
+            if file_object_digests.contains(&digest) {
+                return Err(format!("--file-object names the file object {digest} twice"));
+            }
+            file_object_digests.push(digest);
         }
 
         let config_text =
@@ -236,11 +261,53 @@ mod cli {
             });
         }
 
+        // The file objects: once each, on the ctfs pool's first server. A
+        // file-object manifest entry names one placement, so it is stored at
+        // exactly the one place the manifest names, where the retention sweep
+        // finds it to delete it with the recording.
+        let file_object_server = &pool_servers[0];
+        let mut file_objects: Vec<PlacedObject> = Vec::with_capacity(file_object_paths.len());
+        for (path, digest) in file_object_paths.iter().zip(&file_object_digests) {
+            let bytes = fs::read(path).map_err(|error| format!("failed to read file object {path}: {error}"))?;
+            if bytes.is_empty() {
+                return Err(format!("refusing to upload an empty file object: {path}"));
+            }
+            let sha256 = hex_sha256(&bytes);
+            let object_key = direct_storage_file_object_key(&config.service.tenant_id, &recording_id, digest)?;
+            let object = ManagedUploadObject {
+                object_key: object_key.clone(),
+                local_path: path.clone(),
+                content_length: bytes.len() as u64,
+                sha256: sha256.clone(),
+                kind: ManagedUploadKind::FileObject,
+            };
+            transport
+                .upload_direct(file_object_server, &object, &bytes)
+                .map_err(|error| error.message)?;
+            bytes_written = bytes_written.saturating_add(bytes.len() as u64);
+            let endpoint = file_object_server.endpoint.base_url.trim_end_matches('/').to_string();
+            file_objects.push(PlacedObject {
+                object_id: object_key.clone(),
+                uri: format!("{endpoint}/{object_key}"),
+                size_bytes: bytes.len() as u64,
+                sha256,
+                placement: Placement {
+                    pool: ctfs_pool.id.clone(),
+                    server_id: file_object_server.id.clone(),
+                },
+                upload: UploadState::Uploaded,
+                data_state: DataState::Retained,
+            });
+        }
+
         let manifest = TraceStorageManifest {
             schema: TRACE_STORAGE_SCHEMA.to_string(),
             recording_id: recording_id.clone(),
             service: config.service.clone(),
-            source: TraceSource::ShardedSplitCtfs { segments: segments.clone() },
+            source: TraceSource::ShardedSplitCtfs {
+                segments: segments.clone(),
+                file_objects: file_objects.clone(),
+            },
             lifecycle: LifecycleState::Finalized,
             retry: RetryState {
                 attempt: 0,
@@ -272,8 +339,9 @@ mod cli {
             .map_err(|error| error.message)?;
 
         println!(
-            "direct-mcr-finalize ok recording_id={recording_id} segments={segments} replicas_per_segment={replicas} bytes_written={bytes_written}",
+            "direct-mcr-finalize ok recording_id={recording_id} segments={segments} replicas_per_segment={replicas} file_objects={file_object_count} bytes_written={bytes_written}",
             segments = segments.len(),
+            file_object_count = file_objects.len(),
             replicas = pool_servers.len()
         );
         Ok(())
@@ -495,6 +563,7 @@ mod cli {
                     geid: None,
                     timestamp_unix_nanos: None,
                 },
+                file_objects: Vec::new(),
             },
             lifecycle: LifecycleState::Finalized,
             retry: RetryState {
@@ -534,7 +603,7 @@ mod cli {
     }
 
     fn usage() -> String {
-        "usage: codetracer-managed-upload <subcommand> [args]\n  upload-materialized --path <file> --object-key <key> --sha256 <hex> [--artifact-kind <kind>]\n  direct-mcr-finalize --storage-config <path> --recording-id <id> --object-key-prefix <prefix> --idempotency-key <key> --slice <path> [--slice <path>]...\n  direct-materialized-finalize --storage-config <path> --recording-id <id> --object-key-prefix <prefix> --idempotency-key <key> --artifact-dir <dir> [--language python|ruby|javascript]".to_string()
+        "usage: codetracer-managed-upload <subcommand> [args]\n  upload-materialized --path <file> --object-key <key> --sha256 <hex> [--artifact-kind <kind>]\n  direct-mcr-finalize --storage-config <path> --recording-id <id> --object-key-prefix <prefix> --idempotency-key <key> --slice <path> [--slice <path>]... [--file-object <dir>/cas/files/<2 hex>/<32 hex>]...\n  direct-materialized-finalize --storage-config <path> --recording-id <id> --object-key-prefix <prefix> --idempotency-key <key> --artifact-dir <dir> [--language python|ruby|javascript]".to_string()
     }
 }
 

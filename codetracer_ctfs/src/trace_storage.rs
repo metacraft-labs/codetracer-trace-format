@@ -289,17 +289,104 @@ impl TraceStorageManifest {
     }
 }
 
+/// Where a recording's file objects lie, relative to its trace and below
+/// its upload's slice prefix: `cas/files/<first 2 hex digits>/<32 hex
+/// digits>`, the content-addressed file-object layout every file-object store
+/// uses (a replay reads a file object at that path beside the trace it opens).
+pub const FILE_OBJECTS_DIR: &str = "cas/files";
+
+/// Whether `digest` is a 128-bit digest in lower-case hex (32 digits): the
+/// xxh3-128 content hash a recording's `filemap.bin` records for a file.
+pub fn is_file_object_digest(digest: &str) -> bool {
+    digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `cas/files/<first 2 hex>/<32 hex>` for a file object's digest, or an
+/// error for anything that is not 32 lower-case hex digits, so no caller can
+/// build a path from an unchecked string.
+pub fn file_object_relative_path(digest: &str) -> Result<String, String> {
+    if !is_file_object_digest(digest) {
+        return Err(format!("a file object digest is 32 lower-case hex digits, not: {digest}"));
+    }
+    Ok(format!("{FILE_OBJECTS_DIR}/{}/{digest}", &digest[..2]))
+}
+
+/// The digest a file object's id (or path) names: one that ends in
+/// [`file_object_relative_path`]`(digest)`. `None` for one that does not.
+pub fn file_object_digest(object_id: &str) -> Option<String> {
+    let parts: Vec<&str> = object_id.split('/').collect();
+    let [.., cas, files, dir, digest] = parts.as_slice() else {
+        return None;
+    };
+    (*cas == "cas" && *files == "files" && is_file_object_digest(digest) && *dir == &digest[..2]).then(|| digest.to_string())
+}
+
+/// The key a direct-storage upload stores the file object `digest` under:
+/// its relative path below the upload's slice prefix,
+/// `traces/<tenant id>/<recording id>/slices/cas/files/<2 hex>/<32 hex>`.
+///
+/// The trace-storage service's finalize refuses a file object whose key is
+/// anything else (one key per digest below the upload's own slice prefix, so
+/// the object is stored once per recording and no manifest names another
+/// upload's object), whatever `--object-key-prefix` the slices were given. The
+/// session id of a direct-storage upload is its recording id
+/// ([`HttpDirectStorageTransport::report_direct_finalize`]).
+pub fn direct_storage_file_object_key(tenant_id: &str, recording_id: &str, digest: &str) -> Result<String, String> {
+    if tenant_id.is_empty() || recording_id.is_empty() || tenant_id.contains('/') || recording_id.contains('/') {
+        return Err(format!(
+            "a direct-storage file object needs a tenant id and a recording id that are one path component each (tenant {tenant_id:?}, recording {recording_id:?})"
+        ));
+    }
+    Ok(format!("traces/{tenant_id}/{recording_id}/slices/{}", file_object_relative_path(digest)?))
+}
+
+/// Reads a source's `file_objects`, refusing an entry whose `object_id` is
+/// not named by a digest: a reader writes each file object to that path beside
+/// the trace, so a name it cannot check would let a manifest place a file
+/// anywhere.
+fn deserialize_file_objects<'de, D>(deserializer: D) -> Result<Vec<PlacedObject>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let objects = Vec::<PlacedObject>::deserialize(deserializer)?;
+    for object in &objects {
+        if file_object_digest(&object.object_id).is_none() {
+            return Err(serde::de::Error::custom(format!(
+                "a file object's object_id must end in cas/files/<2 hex>/<32 hex>: {}",
+                object.object_id
+            )));
+        }
+    }
+    Ok(objects)
+}
+
+/// Where a recording's trace is stored.
+///
+/// Every kind may carry `file_objects` (JSON `file_objects`): each a whole
+/// file the recording's replay maps, stored once per recording beside its
+/// segments and named by the content hash its `filemap.bin` entry records.
+/// Its `object_id` ends in [`file_object_relative_path`]`(digest)`. A split
+/// recording needs them where the recorded files are not readable, because its
+/// segments carry the content hashes only. The field is optional and additive:
+/// a manifest from before it has none, an empty list is not written, and a
+/// reader that does not know it ignores it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TraceSource {
     SingleCtfs {
         file: PlacedObject,
+        #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "deserialize_file_objects")]
+        file_objects: Vec<PlacedObject>,
     },
     SplitCtfs {
         segments: Vec<CtfsSegment>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "deserialize_file_objects")]
+        file_objects: Vec<PlacedObject>,
     },
     ShardedSplitCtfs {
         segments: Vec<ShardedCtfsSegment>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "deserialize_file_objects")]
+        file_objects: Vec<PlacedObject>,
     },
     MaterializedArtifact {
         language: MaterializedLanguage,
@@ -307,6 +394,8 @@ pub enum TraceSource {
         #[serde(default)]
         artifacts: Vec<PlacedObject>,
         replay_start: ReplayStart,
+        #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "deserialize_file_objects")]
+        file_objects: Vec<PlacedObject>,
     },
 }
 
@@ -318,18 +407,28 @@ pub struct LogicalCtfsBlockLocation<'a> {
 }
 
 impl TraceSource {
+    /// The recording's file objects, whatever kind of source it is.
+    pub fn file_objects(&self) -> &[PlacedObject] {
+        match self {
+            TraceSource::SingleCtfs { file_objects, .. }
+            | TraceSource::SplitCtfs { file_objects, .. }
+            | TraceSource::ShardedSplitCtfs { file_objects, .. }
+            | TraceSource::MaterializedArtifact { file_objects, .. } => file_objects,
+        }
+    }
+
     pub fn segment_count(&self) -> usize {
         match self {
             TraceSource::SingleCtfs { .. } => 1,
-            TraceSource::SplitCtfs { segments } => segments.len(),
-            TraceSource::ShardedSplitCtfs { segments } => segments.len(),
+            TraceSource::SplitCtfs { segments, .. } => segments.len(),
+            TraceSource::ShardedSplitCtfs { segments, .. } => segments.len(),
             TraceSource::MaterializedArtifact { .. } => 0,
         }
     }
 
     pub fn resolve_logical_ctfs_block(&self, segment_index: u32, block_id: u64) -> Result<LogicalCtfsBlockLocation<'_>, SenderError> {
         match self {
-            TraceSource::SingleCtfs { file } => {
+            TraceSource::SingleCtfs { file, .. } => {
                 if segment_index != 0 {
                     return Err(SenderError::fatal(format!("single CTFS trace has no segment {segment_index}")));
                 }
@@ -339,7 +438,7 @@ impl TraceSource {
                     replicas: vec![file],
                 })
             }
-            TraceSource::SplitCtfs { segments } => {
+            TraceSource::SplitCtfs { segments, .. } => {
                 let segment = segments
                     .iter()
                     .find(|segment| segment.index == segment_index)
@@ -350,7 +449,7 @@ impl TraceSource {
                     replicas: vec![&segment.file],
                 })
             }
-            TraceSource::ShardedSplitCtfs { segments } => {
+            TraceSource::ShardedSplitCtfs { segments, .. } => {
                 let segment = segments
                     .iter()
                     .find(|segment| segment.index == segment_index)
@@ -507,9 +606,19 @@ pub struct ReplicationState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManagedUploadKind {
-    McrSlice { slice_index: u32 },
-    MaterializedArtifact { artifact_kind: String },
+    McrSlice {
+        slice_index: u32,
+    },
+    MaterializedArtifact {
+        artifact_kind: String,
+    },
     Manifest,
+    /// A whole file the recording's replay maps, stored once per recording at
+    /// `cas/files/<2 hex>/<32 hex>` below its slice prefix
+    /// ([`file_object_relative_path`]). Only the direct-storage upload
+    /// (`codetracer-managed-upload direct-mcr-finalize`) stores these from
+    /// Rust; the managed sender has no route for them.
+    FileObject,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -888,6 +997,8 @@ fn content_type_for_upload_kind(kind: &ManagedUploadKind) -> &'static str {
         ManagedUploadKind::McrSlice { .. } => "application/vnd.codetracer.ctfs",
         ManagedUploadKind::MaterializedArtifact { .. } => "application/vnd.codetracer.materialized-trace+json",
         ManagedUploadKind::Manifest => "application/vnd.codetracer.recording-manifest+json",
+        // A program or library image, whatever its format.
+        ManagedUploadKind::FileObject => "application/octet-stream",
     }
 }
 
@@ -1272,6 +1383,7 @@ pub fn upload_materialized_artifacts_from_env(trace_dir: impl AsRef<Path>, langu
                 geid: None,
                 timestamp_unix_nanos: None,
             },
+            file_objects: Vec::new(),
         },
         lifecycle: LifecycleState::Finalized,
         retry: RetryState {
@@ -1447,6 +1559,23 @@ fn materialized_artifact_path(trace_dir: &Path) -> Result<std::path::PathBuf, Se
 }
 
 fn validate_complete_finalize_request(request: &ManagedFinalizeRequest) -> Result<(), SenderError> {
+    validate_complete_source(request)?;
+    // A file object is complete like a slice, and named by its digest: a
+    // recording whose file objects are not all stored does not replay where
+    // its files are not readable, so it must not be finalized as complete.
+    for file_object in request.manifest.source.file_objects() {
+        validate_complete_object(file_object, "file object")?;
+        if file_object_digest(&file_object.object_id).is_none() {
+            return Err(SenderError::fatal(format!(
+                "refusing complete finalize with a file object not named cas/files/<2 hex>/<32 hex>: {}",
+                file_object.object_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_complete_source(request: &ManagedFinalizeRequest) -> Result<(), SenderError> {
     match &request.manifest.source {
         TraceSource::MaterializedArtifact { artifact, artifacts, .. } => {
             validate_complete_object(artifact, "materialized trace artifact")?;
@@ -1460,13 +1589,13 @@ fn validate_complete_finalize_request(request: &ManagedFinalizeRequest) -> Resul
             }
             Ok(())
         }
-        TraceSource::SingleCtfs { file } => {
+        TraceSource::SingleCtfs { file, .. } => {
             if request.total_slices != 1 {
                 return Err(SenderError::fatal("single CTFS finalize must report exactly one slice"));
             }
             validate_complete_object(file, "single CTFS file")
         }
-        TraceSource::SplitCtfs { segments } => {
+        TraceSource::SplitCtfs { segments, .. } => {
             if request.total_slices == 0 || segments.is_empty() {
                 return Err(SenderError::fatal("refusing complete finalize without MCR slice metadata"));
             }
@@ -1488,7 +1617,7 @@ fn validate_complete_finalize_request(request: &ManagedFinalizeRequest) -> Resul
             }
             Ok(())
         }
-        TraceSource::ShardedSplitCtfs { segments } => {
+        TraceSource::ShardedSplitCtfs { segments, .. } => {
             if request.total_slices == 0 || segments.is_empty() {
                 return Err(SenderError::fatal("refusing complete finalize without sharded MCR segment metadata"));
             }
@@ -1624,6 +1753,41 @@ fn storage_endpoint_uri_for_placed_object(object: &PlacedObject) -> String {
     uri.strip_suffix(&suffix).unwrap_or(uri).to_string()
 }
 
+/// The recording's file objects as the trace-storage service's
+/// `fileObjects`: for each its key, the path a reader writes it to beside the
+/// trace (`relativePath`, `cas/files/<2 hex>/<32 hex>`), and its length and
+/// SHA-256, which the service checks against the stored object as it checks a
+/// slice's. An object placed on a storage node (a direct-storage upload) also
+/// names that node, as a sharded replica does, so a reader knows where it is.
+/// An entry whose id is not named by a digest is left out; a complete finalize
+/// refuses one before this runs (`validate_complete_finalize_request`).
+fn file_objects_json(source: &TraceSource) -> Vec<serde_json::Value> {
+    source
+        .file_objects()
+        .iter()
+        .filter_map(|object| {
+            let digest = file_object_digest(&object.object_id)?;
+            let relative_path = file_object_relative_path(&digest).ok()?;
+            let mut entry = serde_json::json!({
+                "objectKey": object.object_id,
+                "relativePath": relative_path,
+                "contentLength": object.size_bytes,
+                "contentHash": format!("sha256:{}", object.sha256),
+                // The service's `UploadCompletionStates` and `RetentionStatuses`,
+                // mapped as the Nim managed sender maps them for a slice.
+                "uploadCompletionState": if object.upload == UploadState::Uploaded { "complete" } else { "uploading" },
+                "retentionStatus": if object.data_state == DataState::Retained { "available" } else { "expired" },
+            });
+            if !object.placement.server_id.is_empty() {
+                entry["storagePoolId"] = serde_json::json!(object.placement.pool);
+                entry["storageServerId"] = serde_json::json!(object.placement.server_id);
+                entry["storageEndpointUri"] = serde_json::json!(storage_endpoint_uri_for_placed_object(object));
+            }
+            Some(entry)
+        })
+        .collect()
+}
+
 fn monolith_recording_manifest(request: &ManagedFinalizeRequest, config: &CodetracerCiSenderConfig, session: &UploadSession) -> serde_json::Value {
     let now = "1970-01-01T00:00:00Z";
     let service = serde_json::json!({
@@ -1644,6 +1808,7 @@ fn monolith_recording_manifest(request: &ManagedFinalizeRequest, config: &Codetr
             artifact,
             artifacts,
             replay_start,
+            ..
         } => {
             let manifest_artifacts = if artifacts.is_empty() {
                 vec![artifact.clone()]
@@ -1699,7 +1864,7 @@ fn monolith_recording_manifest(request: &ManagedFinalizeRequest, config: &Codetr
                 "recordingMode": config.recording_mode,
             })
         }
-        TraceSource::SplitCtfs { segments } => serde_json::json!({
+        TraceSource::SplitCtfs { segments, .. } => serde_json::json!({
             "kind": "mcr_slices",
             "uploadCompletionState": "complete",
             "serviceIdentity": service,
@@ -1723,6 +1888,7 @@ fn monolith_recording_manifest(request: &ManagedFinalizeRequest, config: &Codetr
                 "contentHash": segment.file.sha256,
             })).collect::<Vec<_>>(),
             "materializedTraceArtifacts": [],
+            "fileObjects": file_objects_json(&request.manifest.source),
             "totalSlices": request.total_slices,
             "totalEvents": request.total_events,
             "createdAt": now,
@@ -1730,7 +1896,7 @@ fn monolith_recording_manifest(request: &ManagedFinalizeRequest, config: &Codetr
             "manifestS3Key": manifest_key,
             "recordingMode": config.recording_mode,
         }),
-        TraceSource::ShardedSplitCtfs { segments } => serde_json::json!({
+        TraceSource::ShardedSplitCtfs { segments, .. } => serde_json::json!({
             "kind": "mcr_slices",
             "uploadCompletionState": "complete",
             "serviceIdentity": service,
@@ -1765,6 +1931,7 @@ fn monolith_recording_manifest(request: &ManagedFinalizeRequest, config: &Codetr
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "materializedTraceArtifacts": [],
+            "fileObjects": file_objects_json(&request.manifest.source),
             "totalSlices": request.total_slices,
             "totalEvents": request.total_events,
             "createdAt": now,
@@ -1782,6 +1949,7 @@ fn monolith_recording_manifest(request: &ManagedFinalizeRequest, config: &Codetr
             "missingSliceKeys": [],
             "mcrSlices": [],
             "materializedTraceArtifacts": [],
+            "fileObjects": file_objects_json(&request.manifest.source),
             "totalSlices": request.total_slices,
             "totalEvents": request.total_events,
             "createdAt": now,
@@ -1885,6 +2053,13 @@ impl<B: SharedSenderBackend> ManagedTraceSender<B> {
                 ManagedUploadKind::McrSlice { .. } => self.upload_slice(object)?,
                 ManagedUploadKind::MaterializedArtifact { .. } => self.upload_materialized_artifact(object)?,
                 ManagedUploadKind::Manifest => self.upload_manifest(object)?,
+                // Never queued here: no upload method of this sender takes one.
+                ManagedUploadKind::FileObject => {
+                    return Err(SenderError::fatal(format!(
+                        "the managed sender cannot upload the file object {}",
+                        object.object_key
+                    )));
+                }
             };
             receipts.push(receipt);
         }

@@ -106,9 +106,9 @@ fn test_shared_manifest_models_all_trace_source_variants() {
         assert_eq!(manifest.lifecycle, LifecycleState::Finalized, "{label}");
 
         match (&manifest.source, label) {
-            (TraceSource::SingleCtfs { file }, "single") => assert_eq!(file.placement.pool, "ctfs-hot"),
-            (TraceSource::SplitCtfs { segments }, "split") => assert_eq!(segments.len(), 2),
-            (TraceSource::ShardedSplitCtfs { segments }, "sharded") => {
+            (TraceSource::SingleCtfs { file, .. }, "single") => assert_eq!(file.placement.pool, "ctfs-hot"),
+            (TraceSource::SplitCtfs { segments, .. }, "split") => assert_eq!(segments.len(), 2),
+            (TraceSource::ShardedSplitCtfs { segments, .. }, "sharded") => {
                 assert_eq!(segments[0].shards[0].replicas.len(), 2)
             }
             (TraceSource::MaterializedArtifact { language, artifact, .. }, "python") => {
@@ -126,6 +126,72 @@ fn test_shared_manifest_models_all_trace_source_variants() {
 
         let reparsed = TraceStorageManifest::from_json(&manifest.to_json_pretty().unwrap()).unwrap();
         assert_eq!(reparsed, manifest, "{label}");
+    }
+}
+
+/// A recording's file objects (`source.file_objects`): each a whole file its
+/// replay maps, named by the content hash `filemap.bin` records, at
+/// `cas/files/<2 hex>/<32 hex>`. The field is optional and additive for every
+/// kind, as in the Nim `TraceSource.fileObjects`: a manifest without it reads
+/// as having none and is written back without the key; one with it round-trips
+/// it; an entry not named by a digest is refused, because a reader writes each
+/// file object to that path beside the trace.
+#[test]
+fn test_manifest_carries_file_objects_named_by_their_digest() {
+    let digest = "0123456789abcdef0123456789abcdef";
+    assert_eq!(
+        codetracer_ctfs::trace_storage::file_object_relative_path(digest).unwrap(),
+        "cas/files/01/0123456789abcdef0123456789abcdef"
+    );
+    assert!(codetracer_ctfs::trace_storage::file_object_relative_path("0123456789ABCDEF0123456789ABCDEF").is_err());
+    assert_eq!(
+        codetracer_ctfs::trace_storage::file_object_digest(&format!("traces/t/r/slices/cas/files/01/{digest}")).as_deref(),
+        Some(digest)
+    );
+    assert_eq!(
+        codetracer_ctfs::trace_storage::file_object_digest(&format!("cas/files/02/{digest}")),
+        None
+    );
+    assert_eq!(
+        codetracer_ctfs::trace_storage::file_object_digest(&format!("cas/blobs/01/{digest}")),
+        None
+    );
+    assert_eq!(
+        codetracer_ctfs::trace_storage::direct_storage_file_object_key("tenant-a", "rec-1", digest).unwrap(),
+        format!("traces/tenant-a/rec-1/slices/cas/files/01/{digest}")
+    );
+    assert!(codetracer_ctfs::trace_storage::direct_storage_file_object_key("tenant/a", "rec-1", digest).is_err());
+
+    for name in [
+        "manifest.single_ctfs.json",
+        "manifest.split_ctfs.json",
+        "manifest.sharded_split_ctfs.json",
+        "manifest.python_materialized.json",
+    ] {
+        let without = TraceStorageManifest::from_json(&fixture(name)).unwrap();
+        assert!(without.source.file_objects().is_empty(), "{name}");
+        let written: serde_json::Value = serde_json::from_str(&without.to_json_pretty().unwrap()).unwrap();
+        assert!(written["source"].get("file_objects").is_none(), "{name}: an empty list is not written");
+
+        let mut value: serde_json::Value = serde_json::from_str(&fixture(name)).unwrap();
+        value["source"]["file_objects"] = json!([{
+            "object_id": format!("traces/tenant-a/rec/slices/cas/files/01/{digest}"),
+            "uri": format!("http://store-a/traces/tenant-a/rec/slices/cas/files/01/{digest}"),
+            "size_bytes": 4096,
+            "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "placement": { "pool": "ctfs-hot", "server_id": "store-a" },
+            "upload": "uploaded",
+            "data_state": "retained"
+        }]);
+        let with = TraceStorageManifest::from_json(&value.to_string()).unwrap();
+        assert_eq!(with.source.file_objects().len(), 1, "{name}");
+        assert_eq!(with.source.file_objects()[0].size_bytes, 4096);
+        let again = TraceStorageManifest::from_json(&with.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(again, with, "{name}: file objects round-trip");
+
+        value["source"]["file_objects"][0]["object_id"] = json!("traces/tenant-a/rec/slices/program");
+        let refused = TraceStorageManifest::from_json(&value.to_string()).unwrap_err();
+        assert!(refused.to_string().contains("cas/files/<2 hex>/<32 hex>"), "{name}: {refused}");
     }
 }
 
@@ -364,7 +430,7 @@ fn test_shared_manifest_roundtrips_upload_lifecycle_data_retry_and_finalize_stat
         assert_eq!(manifest.retry.last_error.as_deref(), last_error, "{label}");
         assert_eq!(manifest.finalize, expected_finalize, "{label}");
         match &manifest.source {
-            TraceSource::SingleCtfs { file } => {
+            TraceSource::SingleCtfs { file, .. } => {
                 assert_eq!(file.upload, expected_upload, "{label}");
                 assert_eq!(file.data_state, expected_data, "{label}");
             }
@@ -807,6 +873,7 @@ fn direct_http_sharded_manifest(receipt: &ManagedUploadReceipt) -> TraceStorageM
                     }],
                 }],
             }],
+            file_objects: Vec::new(),
         },
         lifecycle: LifecycleState::Finalized,
         retry: RetryState {
@@ -933,6 +1000,7 @@ fn test_shared_sender_uploads_complete_materialized_artifact_set_before_finalize
                 geid: Some(1),
                 timestamp_unix_nanos: Some(2),
             },
+            file_objects: Vec::new(),
         },
         lifecycle: LifecycleState::Finalized,
         retry: RetryState {
@@ -1041,7 +1109,10 @@ fn sharded_manifest(recording_id: &str, segment_count: u32) -> TraceStorageManif
             tenant_id: "tenant-a".to_string(),
             organization_id: None,
         },
-        source: TraceSource::ShardedSplitCtfs { segments },
+        source: TraceSource::ShardedSplitCtfs {
+            segments,
+            file_objects: Vec::new(),
+        },
         lifecycle: LifecycleState::Finalized,
         retry: RetryState {
             attempt: 0,
@@ -1102,7 +1173,7 @@ fn test_codetracer_ci_backend_refuses_complete_finalize_without_complete_mcr_sli
     assert!(error.message.contains("exactly one slice"));
 
     let mut split_manifest = TraceStorageManifest::from_json(&fixture("manifest.split_ctfs.json")).unwrap();
-    let TraceSource::SplitCtfs { segments } = &mut split_manifest.source else {
+    let TraceSource::SplitCtfs { segments, .. } = &mut split_manifest.source else {
         panic!("fixture should be split_ctfs");
     };
     segments.pop();
@@ -1117,7 +1188,7 @@ fn test_codetracer_ci_backend_refuses_complete_finalize_without_complete_mcr_sli
     assert!(error.message.contains("expected 2 slices, got 1"));
 
     let mut missing_hash_manifest = TraceStorageManifest::from_json(&fixture("manifest.split_ctfs.json")).unwrap();
-    let TraceSource::SplitCtfs { segments } = &mut missing_hash_manifest.source else {
+    let TraceSource::SplitCtfs { segments, .. } = &mut missing_hash_manifest.source else {
         panic!("fixture should be split_ctfs");
     };
     segments[0].file.sha256.clear();

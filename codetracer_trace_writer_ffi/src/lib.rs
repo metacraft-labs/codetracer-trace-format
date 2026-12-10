@@ -246,3 +246,5 @@ mod recording_roundtrip;
 mod test_support;
 #[cfg(test)]
 mod unknown_value_event_tag;
+#[cfg(test)]
+mod value_encoding;

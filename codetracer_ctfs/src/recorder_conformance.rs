@@ -202,7 +202,9 @@ pub fn manifest_declares_dependency(manifest: &str, crate_name: &str) -> bool {
         let line = line.trim();
         if let Some(header) = line.strip_prefix('[') {
             let header = header.trim_end_matches(']').trim();
-            if header == format!("dependencies.{crate_name}") || header.ends_with(&format!(".dependencies.{crate_name}")) {
+            if header == format!("dependencies.{crate_name}")
+                || (header.starts_with("target.") && header.ends_with(&format!(".dependencies.{crate_name}")))
+            {
                 return true;
             }
             in_dependencies = header == "dependencies" || (header.starts_with("target.") && header.ends_with(".dependencies"));

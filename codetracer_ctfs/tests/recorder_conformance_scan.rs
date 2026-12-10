@@ -8,7 +8,8 @@
 //!   `.direnv`, `.repro`);
 //! * `manifest_declares_dependency` counts a crate only as a normal
 //!   dependency: a `dev-` or `build-` dependency, in a table of its own or
-//!   under a target, is not one.
+//!   under a target, is not one, and neither is a `[workspace.dependencies]`
+//!   entry, which only sets what the workspace's members inherit.
 //!
 //! The checkouts are real directory trees in a temporary directory. No mocks.
 
@@ -73,6 +74,30 @@ fn a_dev_or_build_dependency_is_not_a_normal_dependency() {
     for manifest in [
         "[target.'cfg(unix)'.dependencies.codetracer_ctfs]\npath = \"x\"\n",
         "[target.'cfg(unix)'.dependencies]\ncodetracer_ctfs = \"1\"\n",
+    ] {
+        assert!(manifest_declares_dependency(manifest, "codetracer_ctfs"), "{manifest}");
+    }
+}
+
+/// A `[workspace.dependencies.<crate>]` table only sets what the workspace's
+/// members inherit (`<crate>.workspace = true`): it makes the crate a
+/// dependency of no package, so it is none of the three forms that count
+/// (`[dependencies]`, `[target.<cfg>.dependencies]`, `[dependencies.<crate>]`).
+/// Nor is any other table whose header merely ends in `.dependencies.<crate>`.
+/// The package that inherits the entry declares it under its own
+/// `[dependencies]`, and that counts.
+#[test]
+fn a_workspace_dependency_table_is_not_a_normal_dependency() {
+    for manifest in [
+        "[workspace.dependencies.codetracer_ctfs]\npath = \"x\"\n",
+        "[package]\nname = \"rec\"\n\n[workspace.dependencies.codetracer_ctfs]\npath = \"../codetracer_ctfs\"\n",
+        "[package.metadata.tool.dependencies.codetracer_ctfs]\npath = \"x\"\n",
+    ] {
+        assert!(!manifest_declares_dependency(manifest, "codetracer_ctfs"), "{manifest}");
+    }
+    for manifest in [
+        "[workspace.dependencies.codetracer_ctfs]\npath = \"x\"\n\n[dependencies]\ncodetracer_ctfs.workspace = true\n",
+        "[workspace.dependencies.codetracer_ctfs]\npath = \"x\"\n\n[dependencies]\ncodetracer_ctfs = { workspace = true }\n",
     ] {
         assert!(manifest_declares_dependency(manifest, "codetracer_ctfs"), "{manifest}");
     }

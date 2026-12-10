@@ -26,6 +26,7 @@ or the workflow runs.
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -90,6 +91,9 @@ class Fixture:
         (self.profile / "dev" / "include" / "zstd.h").write_text(
             f"#define {PROFILE_MARKER} 1\n")
         # Passes the step's `/nix/store/*` guard and resolves to the fixture.
+        # This assumes /nix/store is a real directory two levels below `/`, as
+        # on a standard Nix install: if it were a symlink, the `..` components
+        # would resolve against its target instead.
         self.store_view = "/nix/store/../.." + str(self.profile)
 
         self.probe = root / "probe.c"
@@ -175,6 +179,12 @@ class Fixture:
             timeout=300)
 
 
+# The step runs only on Linux x64 runners (ci/acquire-native-c-profile.sh
+# refuses any other platform), while `just test` also runs on macOS and
+# Windows. Elsewhere the test is skipped; on Linux a missing compiler or
+# /nix/store stays a failure, so CI there cannot skip it silently.
+@unittest.skipUnless(sys.platform.startswith("linux"),
+                     "the step runs only on Linux x64 runners")
 class NimFfiStepIncludeEnvironment(unittest.TestCase):
     def setUp(self):
         if not compilers():

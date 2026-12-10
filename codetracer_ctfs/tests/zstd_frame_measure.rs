@@ -16,7 +16,7 @@
 //! pledged header is also read by libzstd's `ZSTD_getFrameContentSize`.
 
 use codetracer_ctfs::xxh64::xxh64;
-use codetracer_ctfs::zstd_compat::{decode_all, decode_into};
+use codetracer_ctfs::zstd_compat::decode_all;
 use codetracer_ctfs::zstd_frame::{declared_content_size, frame_compressed_size, pledge_frame_content_size};
 
 const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
@@ -125,6 +125,8 @@ fn every_skippable_magic_is_a_skippable_frame_that_must_fit() {
 #[cfg(not(feature = "pure-rust-zstd"))]
 #[test]
 fn a_pledge_no_frame_of_its_length_could_keep_is_not_allocated_for() {
+    use codetracer_ctfs::zstd_compat::decode_into;
+
     // One raw block of 5 bytes under an 8-byte content size of 2^63.
     let mut frame = MAGIC.to_vec();
     frame.push(0xe0);

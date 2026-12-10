@@ -325,6 +325,49 @@ fn after_an_inline_builtin_scope_paths_are_relative_to_the_project() {
     assert_eq!(resolution.exec(), ExecDecision::Skip, "the project's file selector matches");
 }
 
+/// A file outside every project has no project-relative path, so no module
+/// name is derived from one. An inline filter (the builtin default is one)
+/// has no project root, so it must not make the file's absolute path relative
+/// to nothing: the file keeps the identity it has without the inline filter.
+#[test]
+fn a_file_outside_every_project_has_no_relative_path_or_module_even_after_an_inline_filter() {
+    let project = Project::new();
+    let builtin = filter_body("builtin", TRACE_ALL);
+    let inline = [("builtin-default", builtin.as_str())];
+    let project_filter = project.filter("trace-filter.toml", &filter_body("project", TRACE_ALL));
+    let chains = [
+        (
+            "the project's filter alone",
+            TraceFilterConfig::from_paths(std::slice::from_ref(&project_filter)),
+        ),
+        ("an inline filter alone", TraceFilterConfig::from_inline_and_paths(&inline, &[])),
+        (
+            "an inline filter, then the project's",
+            TraceFilterConfig::from_inline_and_paths(&inline, std::slice::from_ref(&project_filter)),
+        ),
+    ];
+    // Classification reads no file system, so the file need not exist. Every
+    // segment of the path is an identifier, so a module name made from the
+    // whole path (`usr.lib.python3.os`) would pass as a valid one.
+    let stdlib_module = "/usr/lib/python3/os.py";
+    for (chain, config) in chains {
+        let classifier = Classifier::new(config.expect("chain loads"));
+        let resolution = classifier.classify(&ScopeQuery::new(stdlib_module).with_qualname("getcwd"));
+        assert_eq!(resolution.relative_path(), None, "{chain}: the file is outside every project");
+        assert_eq!(resolution.module_name(), None, "{chain}: no module is derived from the path");
+        assert_eq!(
+            resolution.object_name(),
+            Some("getcwd"),
+            "{chain}: the object is named by its qualname alone"
+        );
+        assert_eq!(
+            resolution.absolute_path(),
+            Some(stdlib_module),
+            "{chain}: the absolute path still names the file"
+        );
+    }
+}
+
 #[test]
 fn dot_segments_in_a_scope_path_are_resolved() {
     let project = Project::new();

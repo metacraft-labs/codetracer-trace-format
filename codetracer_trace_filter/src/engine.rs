@@ -424,6 +424,12 @@ impl ScopeContext {
         let mut best_match: Option<(usize, PathBuf)> = None;
         for (idx, source) in sources.iter().enumerate() {
             if let Ok(stripped) = Path::new(filename).strip_prefix(&source.project_root) {
+                // An empty project root (an inline filter has one) is a prefix
+                // of every path, so stripping it leaves an absolute path still
+                // rooted: that file is outside the project, not relative to it.
+                if stripped.has_root() {
+                    continue;
+                }
                 let stripped_owned = stripped.to_path_buf();
                 let better = match &best_match {
                     Some((_, current)) => stripped_owned.components().count() < current.components().count(),

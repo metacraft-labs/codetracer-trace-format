@@ -25,10 +25,16 @@
 //! default, among them). The version-6 fixture moves the same entry array 8
 //! bytes later behind a 24-byte header, at 169 entries, which is the version-6
 //! auto-fill count; every data block keeps its number.
+//!
+//! # The writer
+//!
+//! A `CtfsWriter` created declaring `0` fills the same auto-filled slots: its
+//! container is the explicit-count container apart from bytes 12..15, through
+//! every constructor and at every block size.
 
 use std::collections::BTreeSet;
 
-use codetracer_ctfs::{CompressionMethod, ConcurrentCtfsReader, CtfsError, CtfsReader, CtfsWriter};
+use codetracer_ctfs::{CompressionMethod, ConcurrentCtfsReader, CtfsError, CtfsReader, CtfsWriter, MemoryStore};
 
 const BS: u32 = 4096;
 const V5_AUTO: usize = (BS as usize - 16) / 24;
@@ -236,5 +242,104 @@ fn open_append_on_a_zero_declaration_keeps_its_members_and_adds_to_the_auto_fill
     match w.add_file("onemore") {
         Err(CtfsError::TooManyFiles) => {}
         other => panic!("a full auto-filled root must refuse the next member, got {other:?}"),
+    }
+}
+
+/// `w`, as a constructor returned it, with `files` added and written in slot
+/// order, one member per slot of its root; the next member is then refused
+/// as a full directory (§1, "The Root Directory Is Fixed At Creation", rule
+/// 3).
+fn fill_root(w: Result<CtfsWriter, CtfsError>, files: &[(String, Vec<u8>)], what: &str) -> CtfsWriter {
+    let mut w = w.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    for (slot, (name, content)) in files.iter().enumerate() {
+        let h = w
+            .add_file(name)
+            .unwrap_or_else(|e| panic!("{what}: member {name} refused for slot {slot} of {}: {e:?}", files.len()));
+        w.write(h, content).unwrap();
+    }
+    match w.add_file("onemore") {
+        Err(CtfsError::TooManyFiles) => {}
+        other => panic!("{what}: a full root of {} slots must refuse the next member, got {other:?}", files.len()),
+    }
+    w
+}
+
+/// The writer's side of auto-fill. A `CtfsWriter` created declaring `0` --
+/// the RECOMMENDED declaration (§1, "The Root Directory Is Fixed At
+/// Creation", rule 4) -- gets the `(BlockSize - 16) / 24` slots of the
+/// auto-filled root, as `open_append` does on the same header: every slot
+/// takes a member, the next member is refused as a full directory (rule 3),
+/// and the header still declares `0` (rule 1). A writer that took its own
+/// `0` as the slot count would refuse the first `add_file` with
+/// `TooManyFiles`.
+///
+/// The control writes the same members under the explicit count. The two
+/// containers are the same bytes apart from the declaration, so each member
+/// is in the slot and the blocks the explicit count gives it, and it reads
+/// back whole. Every constructor goes through, at every block size §1 allows.
+#[test]
+fn create_declaring_zero_fills_the_auto_filled_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zero.ct");
+    let on_disk = |w: CtfsWriter| {
+        w.close().unwrap();
+        std::fs::read(&path).unwrap()
+    };
+    for bs in [1024u32, 2048, 4096] {
+        let auto = (bs as usize - 16) / 24;
+        let files = members(auto);
+        let explicit = fill_root(
+            CtfsWriter::create_in_memory(bs, auto as u32, CompressionMethod::None),
+            &files,
+            "explicit control",
+        )
+        .finish_to_bytes()
+        .unwrap();
+        let label = |ctor: &str| format!("{ctor}(block size {bs}, 0)");
+        let images = [
+            ("create", on_disk(fill_root(CtfsWriter::create(&path, bs, 0), &files, &label("create")))),
+            (
+                "create_with_compression",
+                on_disk(fill_root(
+                    CtfsWriter::create_with_compression(&path, bs, 0, CompressionMethod::Zstd),
+                    &files,
+                    &label("create_with_compression"),
+                )),
+            ),
+            (
+                "create_in_memory",
+                fill_root(
+                    CtfsWriter::create_in_memory(bs, 0, CompressionMethod::None),
+                    &files,
+                    &label("create_in_memory"),
+                )
+                .finish_to_bytes()
+                .unwrap(),
+            ),
+            (
+                "create_in_store",
+                fill_root(
+                    CtfsWriter::create_in_store(Box::new(MemoryStore::new()), bs, 0, CompressionMethod::None),
+                    &files,
+                    &label("create_in_store"),
+                )
+                .finish_to_bytes()
+                .unwrap(),
+            ),
+        ];
+        for (ctor, image) in images {
+            let what = label(ctor);
+            assert_eq!(
+                image[12..16],
+                [0u8; 4],
+                "{what}: the header declares 0, and is never rewritten (§1, rule 1)"
+            );
+            let first_difference = (0..image.len().max(explicit.len())).find(|&i| !(12..16).contains(&i) && image.get(i) != explicit.get(i));
+            assert_eq!(
+                first_difference, None,
+                "{what}: the container differs from the explicit-{auto} one outside the declaration"
+            );
+            assert_reads(&mut CtfsReader::from_bytes(image).unwrap(), &files, auto, &what);
+        }
     }
 }

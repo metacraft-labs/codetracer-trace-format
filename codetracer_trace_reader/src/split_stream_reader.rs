@@ -64,7 +64,7 @@
 //! usually true.
 //!
 //! A value event whose tag this reader does not know refuses the trace too
-//! ([`UnknownValueEventTag`]), rather than being skipped: the events after it
+//! (`UnknownValueEventTag`), rather than being skipped: the events after it
 //! may depend on it, and a trace read without it would be shown as if it were
 //! whole.
 
@@ -572,12 +572,12 @@ fn decode_return_value(bytes: &[u8]) -> Result<ValueRecord, String> {
 /// A refusal names them, so that a product built on this reader can name the
 /// release that reads the recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TraceVersions {
+pub(crate) struct TraceVersions {
     /// The container version from the CTFS header.
-    pub container: u8,
+    container: u8,
     /// The `meta.dat` schema version; `None` when the container has no
     /// `meta.dat`, or one too short to hold a version.
-    pub meta_dat: Option<u16>,
+    meta_dat: Option<u16>,
 }
 
 impl TraceVersions {
@@ -601,15 +601,22 @@ impl TraceVersions {
 /// a length-prefixed unknown event (`ValueStreamEvent::Unknown`); it is here,
 /// where the events are published, that it becomes a refusal. The read
 /// returns this, as its error text, and no events.
+///
+/// Crate-private: every public read in this module returns `String` errors,
+/// so the text is the whole contract callers see. Whether to give callers a
+/// typed error to match on is left as a separate API decision rather than
+/// committing a half-public type now.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnknownValueEventTag {
+pub(crate) struct UnknownValueEventTag {
     /// The `values.dat` record (the step index, by the parallel-index
     /// invariant) that carries the event.
-    pub record: u64,
+    record: u64,
     /// The event's position within that record.
-    pub event: usize,
-    pub tag: u8,
-    pub versions: TraceVersions,
+    event: usize,
+    /// The unknown tag byte.
+    tag: u8,
+    /// The format versions the trace names.
+    versions: TraceVersions,
 }
 
 impl std::fmt::Display for UnknownValueEventTag {
@@ -627,8 +634,6 @@ impl std::fmt::Display for UnknownValueEventTag {
         )
     }
 }
-
-impl std::error::Error for UnknownValueEventTag {}
 
 fn push_value_event(
     out: &mut Vec<TraceLowLevelEvent>,

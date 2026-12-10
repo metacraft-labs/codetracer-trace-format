@@ -240,3 +240,5 @@ pub(crate) unsafe fn free_buffer(buf: *mut u8) {
 
 #[cfg(test)]
 mod failures_reach_the_caller;
+#[cfg(test)]
+mod unknown_value_event_tag;

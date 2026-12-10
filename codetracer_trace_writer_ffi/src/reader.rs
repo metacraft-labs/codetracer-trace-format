@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use codetracer_ctfs::CtfsReader;
 use codetracer_ctfs::compact::Profile;
 use codetracer_trace_reader::call_stream_reader::CallStreamReader;
+use codetracer_trace_reader::split_stream_reader::unknown_value_event_tag_refusal;
 use codetracer_trace_reader::value_stream_reader::ValueStreamReader;
 use codetracer_trace_writer::call_stream::CallStreamRecord;
 use codetracer_trace_writer::column_aware::{StepEvent, decode_step_event_declared};
@@ -795,6 +796,12 @@ impl TraceReader {
     }
 
     /// Step `n`'s values: `(varname id, type id, CBOR)`.
+    ///
+    /// A value event of a tag this reader does not know refuses the step, with
+    /// the Rust split-stream reader's refusal of the trace
+    /// (`trace-events.md` §"Forward Compatibility and Self-Delimiting
+    /// Events", item 2): the events after it may depend on it, so the values
+    /// around it are not returned as if the record were whole.
     fn step_values(&mut self, n: u64) -> Result<Vec<(u64, u64, Vec<u8>)>, String> {
         let values = self.values()?;
         if n >= values.count() {
@@ -802,12 +809,20 @@ impl TraceReader {
         }
         let entry = values.read(n)?;
         let mut out = Vec::new();
-        for ev in entry.events {
-            if let ValueStreamEvent::StepValues { values } = ev {
-                for (name, data) in values {
-                    let tid = cbor_top_level_type_id(&data);
-                    out.push((name, tid, data));
+        for (event, ev) in entry.events.into_iter().enumerate() {
+            match ev {
+                ValueStreamEvent::StepValues { values } => {
+                    for (name, data) in values {
+                        let tid = cbor_top_level_type_id(&data);
+                        out.push((name, tid, data));
+                    }
                 }
+                ValueStreamEvent::Unknown { tag, .. } => {
+                    return Err(unknown_value_event_tag_refusal(&mut self.ctfs, n, event, tag));
+                }
+                // Known events that carry no step value (bindings, cells,
+                // assignments): this accessor answers step values only.
+                _ => {}
             }
         }
         Ok(out)
@@ -1265,6 +1280,11 @@ pub unsafe extern "C" fn ct_reader_step(h: *mut TraceReader, n: u64, out_len: *m
     json_fn("ct_reader_step", h, out_len, |r| Ok(step_json(&r.exec()?.event(n)?)))
 }
 
+/// A step whose value record carries a value event of a tag this library
+/// does not know is refused: the call returns NULL, and
+/// `trace_writer_last_error` names the record, the event, the tag and the
+/// trace's versions.
+///
 /// # Safety
 /// `h` is NULL or a live reader; `out_len` is NULL or writable.
 #[unsafe(no_mangle)]
@@ -1546,6 +1566,11 @@ pub unsafe extern "C" fn ct_reader_supports_column_motions(h: *mut TraceReader) 
 // Structured values, calls and events
 // ---------------------------------------------------------------------------
 
+/// A step whose value record carries a value event of a tag this library
+/// does not know is refused: the call returns 0, and
+/// `trace_writer_last_error` names the record, the event, the tag and the
+/// trace's versions.
+///
 /// # Safety
 /// `h` is NULL or a live reader.
 #[unsafe(no_mangle)]
@@ -1555,6 +1580,11 @@ pub unsafe extern "C" fn ct_reader_step_value_count(h: *mut TraceReader, n: u64)
     })
 }
 
+/// A step whose value record carries a value event of a tag this library
+/// does not know is refused: the call returns 1, and
+/// `trace_writer_last_error` names the record, the event, the tag and the
+/// trace's versions.
+///
 /// # Safety
 /// `h` is NULL or a live reader; the out pointers are NULL or writable.
 #[unsafe(no_mangle)]

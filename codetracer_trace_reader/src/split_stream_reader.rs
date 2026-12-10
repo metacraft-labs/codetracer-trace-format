@@ -635,6 +635,24 @@ impl std::fmt::Display for UnknownValueEventTag {
     }
 }
 
+/// The text with which this reader refuses the container `reader` is open on,
+/// when event `event` of its `values.dat` record `record` has the tag `tag`,
+/// which this reader does not know.
+///
+/// For another reader over the same container that must refuse it the same
+/// way (the C ABI's value readers), so that every reader names the stream, the
+/// record, the event, the tag and the trace's versions in the same words. Like
+/// the rest of this module it gives the text, not a type.
+pub fn unknown_value_event_tag_refusal(reader: &mut CtfsReader, record: u64, event: usize, tag: u8) -> String {
+    UnknownValueEventTag {
+        record,
+        event,
+        tag,
+        versions: TraceVersions::of(reader),
+    }
+    .to_string()
+}
+
 fn push_value_event(
     out: &mut Vec<TraceLowLevelEvent>,
     ev: ValueStreamEvent,

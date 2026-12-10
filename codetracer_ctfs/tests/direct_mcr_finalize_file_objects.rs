@@ -11,7 +11,10 @@
 //! upload's slice prefix (`traces/<tenant>/<recording>/slices/cas/files/...`,
 //! the only key the trace-storage service's finalize accepts for a file
 //! object), and name it in the finalize's `fileObjects` with its relative
-//! path, length, SHA-256 and the storage node that holds it.
+//! path, length, SHA-256 and the storage node that holds it. It refuses,
+//! naming what is wrong and before storing a byte, a call without a slice, a
+//! file object named twice, a ctfs pool with fewer servers than the replica
+//! target, and an empty slice.
 //!
 //! The test runs the real helper binary as a subprocess, with real files and
 //! real HTTP over loopback. What it talks to is one stand-in HTTP server
@@ -287,5 +290,96 @@ fn direct_mcr_finalize_refuses_a_file_object_not_named_by_its_digest_before_stor
         String::from_utf8_lossy(&output.stderr).contains("cas/files/<2 hex>/<32 hex>"),
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// `direct-mcr-finalize` with the required arguments and `extra`, run with
+/// the storage config at `config`; it must fail. Its stderr.
+fn refused(config: &str, extra: &[&str]) -> String {
+    let mut args: Vec<String> = [
+        "direct-mcr-finalize",
+        "--storage-config",
+        config,
+        "--recording-id",
+        RECORDING,
+        "--object-key-prefix",
+        "p",
+        "--idempotency-key",
+        "fo-3",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    args.extend(extra.iter().map(|s| s.to_string()));
+    let output = helper(&args).output().unwrap();
+    assert!(!output.status.success(), "the helper accepted {extra:?}");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn direct_mcr_finalize_refuses_a_call_without_a_slice() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("storage-config.json");
+    // Never read: the arguments are refused first.
+    fs::write(&config, b"{}").unwrap();
+    let stderr = refused(&config.to_string_lossy(), &[]);
+    assert!(stderr.contains("at least one --slice <path> is required"), "stderr: {stderr}");
+}
+
+#[test]
+fn direct_mcr_finalize_refuses_a_file_object_named_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("storage-config.json");
+    // Never read: the arguments are refused first.
+    fs::write(&config, b"{}").unwrap();
+    let slice = dir.path().join("slice_0000.ct");
+    fs::write(&slice, b"slice-bytes").unwrap();
+    let object = write_file_object(&dir.path().join("staging"), DIGEST_A, b"program");
+    let stderr = refused(
+        &config.to_string_lossy(),
+        &["--slice", &slice.to_string_lossy(), "--file-object", &object, "--file-object", &object],
+    );
+    assert!(
+        stderr.contains(&format!("--file-object names the file object {DIGEST_A} twice")),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn direct_mcr_finalize_refuses_a_ctfs_pool_smaller_than_its_replica_target() {
+    let dir = tempfile::tempdir().unwrap();
+    // Nothing listens there: a helper that went on to take the lease would
+    // fail with another message.
+    let config = write_storage_config(dir.path(), "http://127.0.0.1:9");
+    let mut json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    json["replication"]["target_replicas"] = serde_json::json!(2);
+    fs::write(&config, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    let slice = dir.path().join("slice_0000.ct");
+    fs::write(&slice, b"slice-bytes").unwrap();
+    let stderr = refused(&config, &["--slice", &slice.to_string_lossy()]);
+    assert!(
+        stderr.contains("ctfs storage pool has 1 server(s) but target_replicas is 2"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn direct_mcr_finalize_refuses_an_empty_slice_before_storing_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    // The stand-in keeps waiting for a finalize that never comes; its thread
+    // ends with the test binary.
+    let (base, received, _server) = start_stand_in_services();
+    let config = write_storage_config(dir.path(), &base);
+    let slice = dir.path().join("slice_0000.ct");
+    fs::write(&slice, b"").unwrap();
+    let stderr = refused(&config, &["--slice", &slice.to_string_lossy()]);
+    assert!(
+        stderr.contains(&format!("refusing to upload empty MCR slice: {}", slice.display())),
+        "stderr: {stderr}"
+    );
+    let requests: Vec<String> = received.try_iter().map(|r| r.request_line).collect();
+    assert!(
+        requests.iter().all(|line| line.starts_with("POST /api/v1/license/sessions/checkout")),
+        "only the lease was taken: {requests:?}"
     );
 }

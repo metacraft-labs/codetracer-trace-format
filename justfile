@@ -6,6 +6,7 @@ test:
   bash codetracer_trace_writer_nim/tests/nimcache_environment.sh
   python3 -B tests/test_override_plugin_pin.py
   python3 -B tests/test_per_crate_recipes_declared.py
+  python3 -B tests/test_nim_ffi_step_include_environment.py
 
 # Run the formatting and clippy lint checks.
 #

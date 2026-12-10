@@ -186,6 +186,12 @@ jobs:
           zstd_dev_nar=$("$nix_image" hash path --type sha256 --sri "$zstd_dev")
           zstd_out_nar=$("$nix_image" hash path --type sha256 --sri "$zstd_out")
           nimble install -y stew results
+          # -I alone does not exclude an inherited include directory: GCC and
+          # Clang search CPATH (and C_INCLUDE_PATH/CPLUS_INCLUDE_PATH) after
+          # the -I directories but before their system headers, so a stdio.h
+          # left there by the runner or an earlier step would shadow the
+          # system one. Compile against the declared profile only.
+          unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH
           nim c --app:staticlib --mm:arc --noMain -d:release \
             --passC:"-fPIC" --passC:"-I$zstd_dev/include" --passL:"-L$zstd_out/lib" -p:src \
             -o:libcodetracer_trace_writer.a src/codetracer_trace_writer_ffi.nim

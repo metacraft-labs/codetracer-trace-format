@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use crate::base64;
 use num_derive::FromPrimitive;
-use schemars::JsonSchema;
+use schemars::JsonSchema_repr;
 use serde::{Deserialize, Serialize};
 use serde_repr::*;
 
@@ -649,7 +649,7 @@ pub enum ValueRecord {
 }
 
 /// Categories of types recorded in the trace.
-#[derive(Debug, Default, Copy, Clone, FromPrimitive, Serialize_repr, Deserialize_repr, PartialEq, JsonSchema)]
+#[derive(Debug, Default, Copy, Clone, FromPrimitive, Serialize_repr, Deserialize_repr, PartialEq, JsonSchema_repr)]
 #[repr(u8)]
 pub enum TypeKind {
     #[default]
@@ -713,7 +713,7 @@ pub enum TypeKind {
 /// `trace-events.md` §"EventLogKind (u8 enum)": a recorder gives an operation
 /// the kind that describes it, and `WriteOther` / `ReadOther` only when none
 /// does.
-#[derive(Debug, Default, Copy, Clone, FromPrimitive, Serialize_repr, Deserialize_repr, PartialEq, Eq, Hash, JsonSchema)]
+#[derive(Debug, Default, Copy, Clone, FromPrimitive, Serialize_repr, Deserialize_repr, PartialEq, Eq, Hash, JsonSchema_repr)]
 #[repr(u8)]
 pub enum EventLogKind {
     /// Output to stdout, or an unspecified write.

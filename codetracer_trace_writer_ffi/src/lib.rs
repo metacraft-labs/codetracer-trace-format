@@ -239,6 +239,8 @@ pub(crate) unsafe fn free_buffer(buf: *mut u8) {
 }
 
 #[cfg(test)]
+mod column_aware_recording;
+#[cfg(test)]
 mod container_lifecycle;
 #[cfg(test)]
 mod failures_reach_the_caller;

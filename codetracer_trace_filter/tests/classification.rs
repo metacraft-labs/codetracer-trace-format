@@ -520,19 +520,12 @@ fn a_later_filters_default_does_not_reach_a_value_an_earlier_pattern_matches() {
     assert_eq!(policy.decide(ValueKind::Arg, "password"), ValueAction::Redact);
 }
 
-// EXPECTED FAILURE (strict). The same rule holds for a later `[scope]`
-// default of `drop`, but when the composed value default is `drop`,
-// `classify` discards the value patterns of the filters before the one that
-// stated it, so the later default reaches `user_id` and drops it.
-//
-// `should_panic` is pinned to the unique message of the property assertion,
-// so the test stays green only while the defect is present:
-// * fixed: nothing panics, and libtest fails it ("did not panic");
-// * fixture broken: the panic message differs, and libtest fails it.
-// When the defect is fixed, remove `should_panic` and keep the assertions.
+/// The same holds when the later `[scope]` default is `drop`: a composed
+/// value default of `drop` does not discard the earlier filter's patterns,
+/// so its pattern still decides `user_id` and only an unnamed value is
+/// dropped.
 #[test]
-#[should_panic(expected = "DEFECT STILL PRESENT: a later drop default reached a value an earlier filter's pattern matches")]
-fn expected_failure_a_later_drop_default_does_not_reach_a_value_an_earlier_pattern_matches() {
+fn a_later_drop_default_does_not_reach_a_value_an_earlier_pattern_matches() {
     let project = Project::new();
     let classifier = chain(
         &project,
@@ -543,18 +536,16 @@ fn expected_failure_a_later_drop_default_does_not_reach_a_value_an_earlier_patte
     );
     let resolution = classify(&classifier, &project, "app/auth.py", Some("login"));
     let policy = resolution.value_policy();
-    // Fixture: the later filter's default applies to a value no pattern names.
-    assert_eq!(policy.default_action(), ValueAction::Drop, "fixture: the composed value default is drop");
+    assert_eq!(policy.default_action(), ValueAction::Drop, "the composed value default is drop");
     assert_eq!(
         policy.decide(ValueKind::Arg, "password"),
         ValueAction::Drop,
-        "fixture: an unnamed value is dropped"
+        "an unnamed value is dropped"
     );
-    // The property.
     assert_eq!(
         policy.decide(ValueKind::Arg, "user_id"),
         ValueAction::Allow,
-        "DEFECT STILL PRESENT: a later drop default reached a value an earlier filter's pattern matches"
+        "a later drop default reached a value an earlier filter's pattern matches"
     );
 }
 

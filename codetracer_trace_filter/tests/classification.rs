@@ -142,6 +142,20 @@ fn an_empty_module_hint_is_ignored() {
     assert_eq!(resolution.object_name(), Some("app.foo.run"));
 }
 
+/// The hint is the recorder's `pkg` identity (spec § 10), named the way the
+/// recorder names its packages: a Ruby gem name may hold `-`.
+#[test]
+fn a_module_hint_that_is_not_a_dotted_identifier_is_the_pkg_identity() {
+    let project = Project::new();
+    let classifier = project.classifier(&skip_rule("pkg:rack-test"));
+    let file = path_str(&project.source("lib/rack/test.rb"));
+    let resolution = classifier.classify(&ScopeQuery::new(&file).with_qualname("get").with_module_hint("rack-test"));
+    assert_eq!(resolution.module_name(), Some("rack-test"));
+    assert_eq!(resolution.object_name(), Some("rack-test.get"));
+    assert_eq!(resolution.exec(), ExecDecision::Skip, "the gem's `pkg` rule applies");
+    assert_eq!(resolution.matched_rule_index(), Some(0));
+}
+
 #[test]
 fn a_valid_module_name_is_a_dotted_identifier() {
     for name in ["app", "app.foo", "pkg_2.real_mod", "_private._x"] {

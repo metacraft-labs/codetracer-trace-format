@@ -55,6 +55,39 @@ fn a_file_container_is_named_for_the_program_and_finished_by_free() {
     unsafe { ct_reader_close(r) };
 }
 
+/// A program with no file stem (NULL, empty, or the root) still names its
+/// container `<directory of the events path>/<program stem>.ct`: with the
+/// stem empty that is `.ct`, the name the Nim library gives it, and not
+/// `.ct.ct`.
+#[test]
+fn a_program_with_no_file_stem_names_the_container_dot_ct() {
+    for program in [None, Some(""), Some("/")] {
+        let dir = tempfile::tempdir().unwrap();
+        let program_c = program.map(c);
+        let h = unsafe { trace_writer_new(program_c.as_ref().map_or(null(), |p| p.as_ptr()), BINARY) };
+        assert!(!h.is_null(), "program {program:?}: {}", last_error());
+        let events = path_c(&dir.path().join("trace_events.bin"));
+        let main = c(MAIN);
+        unsafe {
+            assert_eq!(trace_writer_begin_events(h, events.as_ptr()), 0, "program {program:?}: {}", last_error());
+            trace_writer_start(h, main.as_ptr(), 1);
+            trace_writer_register_step(h, main.as_ptr(), 2);
+            assert_eq!(trace_writer_close(h), 0, "program {program:?}: {}", last_error());
+            trace_writer_free(h);
+        }
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, [".ct"], "program {program:?}");
+        let ct = path_c(&dir.path().join(".ct"));
+        let r = unsafe { ct_reader_open(ct.as_ptr()) };
+        assert!(!r.is_null(), "program {program:?}: the container opens: {}", last_error());
+        assert_eq!(unsafe { ct_reader_step_count(r) }, 2, "program {program:?}");
+        unsafe { ct_reader_close(r) };
+    }
+}
+
 /// A writer open on a file refuses in-memory mode, one open in memory
 /// refuses a file, and repeating the begin a writer was opened with is
 /// accepted.

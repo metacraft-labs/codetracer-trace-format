@@ -245,6 +245,8 @@ mod column_aware_recording;
 #[cfg(test)]
 mod container_lifecycle;
 #[cfg(test)]
+mod error_buffer;
+#[cfg(test)]
 mod failures_reach_the_caller;
 #[cfg(test)]
 mod meta_dat_buffers;

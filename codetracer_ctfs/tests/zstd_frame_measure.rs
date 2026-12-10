@@ -4,17 +4,20 @@
 //! lie inside the input; a Zstandard frame counts its dictionary ID at the
 //! width its descriptor gives, one byte of content for an RLE block, and the
 //! 4-byte checksum when its descriptor says there is one; the reserved block
-//! type is refused. And `zstd_compat::decode_into` does not size its output by
-//! a pledge no frame of that length could keep: such a frame is refused, as
-//! `decode_all` refuses it, instead of being allocated for.
+//! type is refused. `zstd_frame::pledge_frame_content_size` inserts the
+//! content size after the dictionary ID, at the width its descriptor gives.
+//! And `zstd_compat::decode_into` does not size its output by a pledge no
+//! frame of that length could keep: such a frame is refused, as `decode_all`
+//! refuses it, instead of being allocated for.
 //!
 //! The frames are written byte by byte from the RFC's layout; each one that
 //! a decoder can read without a dictionary is also decoded by the production
-//! `zstd_compat::decode_all`, so the bytes measured are a real frame.
+//! `zstd_compat::decode_all`, so the bytes measured are a real frame, and a
+//! pledged header is also read by libzstd's `ZSTD_getFrameContentSize`.
 
 use codetracer_ctfs::xxh64::xxh64;
 use codetracer_ctfs::zstd_compat::{decode_all, decode_into};
-use codetracer_ctfs::zstd_frame::{declared_content_size, frame_compressed_size};
+use codetracer_ctfs::zstd_frame::{declared_content_size, frame_compressed_size, pledge_frame_content_size};
 
 const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
@@ -60,6 +63,24 @@ fn a_two_byte_dictionary_id_is_two_bytes() {
     assert_eq!(frame.len(), 4 + 1 + 2 + 1 + 3 + 5);
     assert_eq!(declared_content_size(&frame), Some(5));
     assert_eq!(frame_compressed_size(&frame), Ok(frame.len()));
+
+    // A frame that pledges no content size is given one after its dictionary
+    // ID. Its Single_Segment_flag is clear, so a Window_Descriptor comes first.
+    let mut unpledged = MAGIC.to_vec();
+    unpledged.extend_from_slice(&[0x02, 0x00, 0x34, 0x12]);
+    unpledged.extend_from_slice(&block_header(true, 0, 5));
+    unpledged.extend_from_slice(b"hello");
+    assert_eq!(declared_content_size(&unpledged), None);
+    let pledged = pledge_frame_content_size(unpledged, 5).unwrap();
+    let mut expected = MAGIC.to_vec();
+    expected.extend_from_slice(&[0xc2, 0x00, 0x34, 0x12]);
+    expected.extend_from_slice(&5u64.to_le_bytes());
+    expected.extend_from_slice(&block_header(true, 0, 5));
+    expected.extend_from_slice(b"hello");
+    assert_eq!(pledged, expected);
+    assert_eq!(declared_content_size(&pledged), Some(5));
+    assert_eq!(zstd::zstd_safe::get_frame_content_size(&pledged).expect("a valid frame header"), Some(5));
+    assert_eq!(frame_compressed_size(&pledged), Ok(pledged.len()));
 }
 
 #[test]

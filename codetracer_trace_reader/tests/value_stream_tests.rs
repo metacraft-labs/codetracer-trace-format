@@ -290,7 +290,8 @@ fn an_unknown_value_event_tag_refuses_the_trace() {
         };
         for needle in [
             "values.dat".to_string(),
-            format!("record {at}"),
+            format!("record {at} carries"),
+            "(event 1 of the record)".to_string(),
             format!("tag {UNKNOWN_TAG}"),
             "container version 5".to_string(),
             "meta.dat version 7".to_string(),

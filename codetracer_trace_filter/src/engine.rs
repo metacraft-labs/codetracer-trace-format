@@ -509,10 +509,15 @@ pub fn normalise_to_posix(path: &Path) -> Option<String> {
         return None;
     }
     let mut parts = Vec::new();
-    for component in path.components() {
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
         match component {
             Component::Normal(part) => parts.push(part.to_string_lossy().to_string()),
             Component::Prefix(prefix) => parts.push(prefix.as_os_str().to_string_lossy().to_string()),
+            // After a prefix, the join already writes the root's `/` before the
+            // next component (`C:` `/` `x`); an empty part would double it
+            // (`C://x`). A bare `C:\` keeps it, for the trailing `/` of `C:/`.
+            Component::RootDir if !parts.is_empty() && components.peek().is_some() => {}
             Component::RootDir => parts.push(String::new()),
             Component::CurDir => continue,
             Component::ParentDir => parts.push("..".to_string()),

@@ -422,6 +422,16 @@ impl StepMapReader {
     ) -> Result<(), String> {
         let name = STEP_MAP_FILE_NAME;
         let chunk = self.chunks[c];
+        // The table key is the key of the chunk's first record, so a chunk
+        // must hold one: read as a chunk with no lines, it would answer the
+        // lookups the table sends to it with no steps, also for lines the
+        // chunk before it holds.
+        if raw.is_empty() {
+            return Err(format!(
+                "{name}: chunk {c} holds no line record, so no first record carries its table key {:?}",
+                chunk.first
+            ));
+        }
         let mut pos = 0usize;
         let (mut path, mut line) = chunk.first;
         let mut first = true;

@@ -11,6 +11,10 @@
 //!   alone overflows.
 //! * A lookup inflates only the chunk that can hold its line, so a chunk
 //!   whose frame is missing refuses the reads that reach it, and only those.
+//! * A chunk's table key is the key of its first record, so a chunk that
+//!   holds no record is refused by name, by the full load and by a lookup
+//!   alike, rather than read as a chunk with no lines, which would have a
+//!   lookup answer that no step ran on a line the full load gives steps.
 //!
 //! A varint read as the bits that fit, or a run whose ids wrap past 2^64,
 //! would answer a breakpoint with steps the trace never recorded; refusing the
@@ -21,6 +25,8 @@
 //! writer produces them; their frames are compressed exactly as a writer's
 //! are.
 
+use codetracer_ctfs::MemberBytes;
+use codetracer_trace_reader::ChunkForm;
 use codetracer_trace_reader::step_map_reader::StepMapReader;
 use codetracer_trace_writer::step_map::{STEP_MAP_FILE_NAME, STEP_MAP_MAGIC, STEP_MAP_VERSION, STEP_MAP_ZSTD_LEVEL, StepMapBuilder};
 
@@ -176,4 +182,52 @@ fn a_lookup_inflates_only_the_chunk_that_can_hold_its_line() {
     assert!(err.contains("chunk 0") && err.contains("declare"), "{err}");
     let err = r.load_all().expect_err("the full load inflates every chunk");
     assert!(err.contains("chunk 0") && err.contains("declare"), "{err}");
+}
+
+/// A chunk's table key is the key of its first record, so a chunk that holds
+/// no record — a frame that inflates to nothing or, in a compact container, a
+/// chunk of no bytes whose table entry shares the next one's offset — is
+/// refused by name, by the full load and by a lookup alike. Read as a chunk
+/// with no lines, it would split the two: the table sends a lookup of line 20
+/// to the empty chunk 1, which would answer that no step ran there, while the
+/// full load gives line 20 the id chunk 0 holds for it.
+#[test]
+fn a_chunk_that_holds_no_record_is_refused_by_the_full_load_and_a_lookup_alike() {
+    // Chunk 0, keyed (0, 5), holds (0, 5) and (0, 20); chunk 1, keyed
+    // (0, 10), holds nothing; chunk 2, keyed (0, 30), holds (0, 30).
+    let first = [rec(0, 5, 1, &[(1, 1)]), rec(0, 15, 1, &[(2, 1)])].concat();
+    let last = rec(0, 30, 1, &[(3, 1)]);
+    let at = first.len() as u64;
+    let stored = [&first[..], &last[..]].concat();
+    for (form, whole, holed) in [
+        (
+            ChunkForm::Framed,
+            member((1, 3, 3), &[((0, 5), first.clone()), ((0, 30), last.clone())]),
+            member((1, 3, 3), &[((0, 5), first.clone()), ((0, 10), Vec::new()), ((0, 30), last.clone())]),
+        ),
+        (
+            ChunkForm::Stored,
+            assemble((1, 3, 3), &[(0, (0, 5)), (at, (0, 30))], &stored),
+            assemble((1, 3, 3), &[(0, (0, 5)), (at, (0, 10)), (at, (0, 30))], &stored),
+        ),
+    ] {
+        // What the full load and a lookup each answer for line 20.
+        let answers = |bytes: &[u8]| {
+            let open = || StepMapReader::from_member_as(MemberBytes::from(bytes.to_vec()), form);
+            let full = open().and_then(|r| r.load_all()).map(|all| all.get(&(0, 20)).map(<[u64]>::to_vec));
+            (full, open().and_then(|mut r| r.lookup(0, 20)))
+        };
+        let control = (Ok(Some(vec![1])), Ok(Some(vec![1])));
+        assert_eq!(answers(&whole), control, "{form:?}: without chunk 1, both give line 20 its id");
+        let (full, looked_up) = answers(&holed);
+        for (way, answer) in [("the full load", &full), ("a lookup", &looked_up)] {
+            let refused = answer
+                .as_ref()
+                .is_err_and(|err| err.contains("chunk 1") && err.contains("table key") && err.contains("(0, 10)"));
+            assert!(
+                refused,
+                "{form:?}: {way} must refuse chunk 1 by name; the full load answers {full:?}, a lookup {looked_up:?}"
+            );
+        }
+    }
 }

@@ -87,8 +87,9 @@ mod cli {
     }
 
     /// `direct-mcr-finalize`: load a static `TraceStorageConfig`, check out an
-    /// Enterprise lease, PUT each split MCR slice file to every storage server
-    /// in the configured ctfs pool (replication target), then submit a
+    /// Enterprise lease, PUT each split MCR slice file to
+    /// `replication.target_replicas` distinct storage servers of the
+    /// configured ctfs pool ([`ctfs_replica_servers`]), then submit a
     /// metadata-only `direct-storage` finalize to codetracer-ci.
     ///
     /// Invoked by `ct_cli record --storage-config <path>` after the post-record
@@ -168,33 +169,7 @@ mod cli {
 
         let mut transport = HttpDirectStorageTransport::from_trace_storage_config(&config).map_err(|error| error.message)?;
 
-        // Resolve which storage servers the ctfs-purpose pool maps to. Each slice
-        // is replicated to *every* server in that pool: replication=N requires N
-        // pool members.
-        let ctfs_pool: &StoragePool = config
-            .pools
-            .iter()
-            .find(|pool| pool.purpose == StoragePoolPurpose::Ctfs)
-            .ok_or_else(|| "storage config has no ctfs-purpose storage pool".to_string())?;
-        let pool_servers: Vec<StorageServer> = ctfs_pool
-            .server_ids
-            .iter()
-            .map(|server_id| {
-                config
-                    .storage_servers
-                    .iter()
-                    .find(|server| &server.id == server_id)
-                    .cloned()
-                    .ok_or_else(|| format!("ctfs storage pool references unknown server {server_id}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if (pool_servers.len() as u8) < config.replication.target_replicas {
-            return Err(format!(
-                "ctfs storage pool has {} server(s) but target_replicas is {}",
-                pool_servers.len(),
-                config.replication.target_replicas
-            ));
-        }
+        let (ctfs_pool, replica_servers) = ctfs_replica_servers(&config)?;
 
         let mut lease_checker = HttpEnterpriseLeaseChecker::new();
         let lease_config = config
@@ -204,68 +179,14 @@ mod cli {
         let lease = lease_checker.checkout(&lease_config).map_err(|error| error.message)?;
 
         let prefix = object_key_prefix.trim_end_matches('/').to_string();
-        let mut segments: Vec<ShardedCtfsSegment> = Vec::with_capacity(slice_paths.len());
-        let mut bytes_written: u64 = 0;
-        for (slice_index, slice_path) in slice_paths.iter().enumerate() {
-            let bytes = fs::read(slice_path).map_err(|error| format!("failed to read slice {slice_path}: {error}"))?;
-            if bytes.is_empty() {
-                return Err(format!("refusing to upload empty MCR slice: {slice_path}"));
-            }
-            let sha256 = hex_sha256(&bytes);
+        let (segments, mut bytes_written) = upload_slices(&mut transport, ctfs_pool, &replica_servers, &prefix, &slice_paths)?;
 
-            let _file_name = Path::new(slice_path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| format!("invalid slice path (no file name): {slice_path}"))?;
-
-            let mut replicas: Vec<PlacedObject> = Vec::with_capacity(pool_servers.len());
-            for server in &pool_servers {
-                let object_key = format!("{prefix}/segment_{slice_index:04}_replica_{server_id}.ct", server_id = server.id);
-                let object = ManagedUploadObject {
-                    object_key: object_key.clone(),
-                    local_path: slice_path.clone(),
-                    content_length: bytes.len() as u64,
-                    sha256: sha256.clone(),
-                    kind: ManagedUploadKind::McrSlice {
-                        slice_index: slice_index as u32,
-                    },
-                };
-                transport.upload_direct(server, &object, &bytes).map_err(|error| error.message)?;
-                bytes_written = bytes_written.saturating_add(bytes.len() as u64);
-                let endpoint = server.endpoint.base_url.trim_end_matches('/').to_string();
-                replicas.push(PlacedObject {
-                    object_id: object_key.clone(),
-                    uri: format!("{endpoint}/{object_key}"),
-                    size_bytes: bytes.len() as u64,
-                    sha256: sha256.clone(),
-                    placement: Placement {
-                        pool: ctfs_pool.id.clone(),
-                        server_id: server.id.clone(),
-                    },
-                    upload: UploadState::Uploaded,
-                    data_state: DataState::Retained,
-                });
-            }
-
-            let block_end = (bytes.len() as u64).saturating_sub(1);
-            segments.push(ShardedCtfsSegment {
-                index: slice_index as u32,
-                geid_start: (slice_index as u64).saturating_add(1),
-                geid_end: (slice_index as u64).saturating_add(2),
-                shards: vec![CtfsShard {
-                    shard_index: 0,
-                    block_start: 0,
-                    block_end,
-                    replicas,
-                }],
-            });
-        }
-
-        // The file objects: once each, on the ctfs pool's first server. A
-        // file-object manifest entry names one placement, so it is stored at
-        // exactly the one place the manifest names, where the retention sweep
-        // finds it to delete it with the recording.
-        let file_object_server = &pool_servers[0];
+        // The file objects: once each, on the ctfs pool's first server (which
+        // also holds a replica of every slice). A file-object manifest entry
+        // names one placement, so it is stored at exactly the one place the
+        // manifest names, where the retention sweep finds it to delete it with
+        // the recording.
+        let file_object_server = &replica_servers[0];
         let mut file_objects: Vec<PlacedObject> = Vec::with_capacity(file_object_paths.len());
         for (path, digest) in file_object_paths.iter().zip(&file_object_digests) {
             let bytes = fs::read(path).map_err(|error| format!("failed to read file object {path}: {error}"))?;
@@ -342,9 +263,117 @@ mod cli {
             "direct-mcr-finalize ok recording_id={recording_id} segments={segments} replicas_per_segment={replicas} file_objects={file_object_count} bytes_written={bytes_written}",
             segments = segments.len(),
             file_object_count = file_objects.len(),
-            replicas = pool_servers.len()
+            replicas = replica_servers.len()
         );
         Ok(())
+    }
+
+    /// The ctfs-purpose pool and the servers of it that hold a replica of
+    /// every slice: the first `replication.target_replicas` distinct servers
+    /// the pool lists, in its order.
+    ///
+    /// A pool names every server that can take ctfs objects, which can be
+    /// more servers than a recording keeps copies on. `target_replicas` is how
+    /// many copies of each shard it keeps, and the control plane checks that
+    /// the finalize names exactly that many, so the pool's other servers get
+    /// none: a copy there would be bytes no recording names. A pool listing
+    /// fewer distinct servers than the target is refused before anything is
+    /// stored.
+    fn ctfs_replica_servers(config: &TraceStorageConfig) -> Result<(&StoragePool, Vec<StorageServer>), String> {
+        let ctfs_pool: &StoragePool = config
+            .pools
+            .iter()
+            .find(|pool| pool.purpose == StoragePoolPurpose::Ctfs)
+            .ok_or_else(|| "storage config has no ctfs-purpose storage pool".to_string())?;
+        let mut servers: Vec<StorageServer> = Vec::with_capacity(ctfs_pool.server_ids.len());
+        for server_id in &ctfs_pool.server_ids {
+            let server = config
+                .storage_servers
+                .iter()
+                .find(|server| &server.id == server_id)
+                .ok_or_else(|| format!("ctfs storage pool references unknown server {server_id}"))?;
+            if !servers.iter().any(|selected| selected.id == server.id) {
+                servers.push(server.clone());
+            }
+        }
+        let target_replicas = usize::from(config.replication.target_replicas);
+        if target_replicas == 0 || servers.len() < target_replicas {
+            return Err(format!(
+                "ctfs storage pool has {} distinct server(s) but target_replicas is {target_replicas}",
+                servers.len()
+            ));
+        }
+        servers.truncate(target_replicas);
+        Ok((ctfs_pool, servers))
+    }
+
+    /// Stores each slice on every server of `replica_servers` and returns the
+    /// manifest's segments, each naming those replicas, with the bytes
+    /// written.
+    fn upload_slices<T: DirectStorageTransport>(
+        transport: &mut T,
+        ctfs_pool: &StoragePool,
+        replica_servers: &[StorageServer],
+        prefix: &str,
+        slice_paths: &[String],
+    ) -> Result<(Vec<ShardedCtfsSegment>, u64), String> {
+        let mut segments: Vec<ShardedCtfsSegment> = Vec::with_capacity(slice_paths.len());
+        let mut bytes_written: u64 = 0;
+        for (slice_index, slice_path) in slice_paths.iter().enumerate() {
+            let bytes = fs::read(slice_path).map_err(|error| format!("failed to read slice {slice_path}: {error}"))?;
+            if bytes.is_empty() {
+                return Err(format!("refusing to upload empty MCR slice: {slice_path}"));
+            }
+            let sha256 = hex_sha256(&bytes);
+
+            let _file_name = Path::new(slice_path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| format!("invalid slice path (no file name): {slice_path}"))?;
+
+            let mut replicas: Vec<PlacedObject> = Vec::with_capacity(replica_servers.len());
+            for server in replica_servers {
+                let object_key = format!("{prefix}/segment_{slice_index:04}_replica_{server_id}.ct", server_id = server.id);
+                let object = ManagedUploadObject {
+                    object_key: object_key.clone(),
+                    local_path: slice_path.clone(),
+                    content_length: bytes.len() as u64,
+                    sha256: sha256.clone(),
+                    kind: ManagedUploadKind::McrSlice {
+                        slice_index: slice_index as u32,
+                    },
+                };
+                transport.upload_direct(server, &object, &bytes).map_err(|error| error.message)?;
+                bytes_written = bytes_written.saturating_add(bytes.len() as u64);
+                let endpoint = server.endpoint.base_url.trim_end_matches('/').to_string();
+                replicas.push(PlacedObject {
+                    object_id: object_key.clone(),
+                    uri: format!("{endpoint}/{object_key}"),
+                    size_bytes: bytes.len() as u64,
+                    sha256: sha256.clone(),
+                    placement: Placement {
+                        pool: ctfs_pool.id.clone(),
+                        server_id: server.id.clone(),
+                    },
+                    upload: UploadState::Uploaded,
+                    data_state: DataState::Retained,
+                });
+            }
+
+            let block_end = (bytes.len() as u64).saturating_sub(1);
+            segments.push(ShardedCtfsSegment {
+                index: slice_index as u32,
+                geid_start: (slice_index as u64).saturating_add(1),
+                geid_end: (slice_index as u64).saturating_add(2),
+                shards: vec![CtfsShard {
+                    shard_index: 0,
+                    block_start: 0,
+                    block_end,
+                    replicas,
+                }],
+            });
+        }
+        Ok((segments, bytes_written))
     }
 
     fn hex_sha256(bytes: &[u8]) -> String {
@@ -604,6 +633,187 @@ mod cli {
 
     fn usage() -> String {
         "usage: codetracer-managed-upload <subcommand> [args]\n  upload-materialized --path <file> --object-key <key> --sha256 <hex> [--artifact-kind <kind>]\n  direct-mcr-finalize --storage-config <path> --recording-id <id> --object-key-prefix <prefix> --idempotency-key <key> --slice <path> [--slice <path>]... [--file-object <dir>/cas/files/<2 hex>/<32 hex>]...\n  direct-materialized-finalize --storage-config <path> --recording-id <id> --object-key-prefix <prefix> --idempotency-key <key> --artifact-dir <dir> [--language python|ruby|javascript]".to_string()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use codetracer_ctfs::trace_storage::{EnterpriseLeaseGrant, ManagedUploadReceipt, SenderError, SenderHealth};
+
+        /// Records each object stored, with the server it was stored on.
+        #[derive(Default)]
+        struct FakeTransport {
+            uploads: Vec<(String, String)>,
+        }
+
+        impl DirectStorageTransport for FakeTransport {
+            fn upload_direct(
+                &mut self,
+                server: &StorageServer,
+                object: &ManagedUploadObject,
+                _bytes: &[u8],
+            ) -> Result<ManagedUploadReceipt, SenderError> {
+                self.uploads.push((server.id.clone(), object.object_key.clone()));
+                Ok(ManagedUploadReceipt {
+                    object_key: object.object_key.clone(),
+                    storage_pool_id: server.pool.clone(),
+                    storage_server_id: server.id.clone(),
+                    storage_endpoint_uri: server.endpoint.base_url.clone(),
+                })
+            }
+
+            fn report_direct_finalize(&mut self, _request: &ManagedFinalizeRequest, _lease: &EnterpriseLeaseGrant) -> Result<(), SenderError> {
+                Ok(())
+            }
+
+            fn health(&self) -> SenderHealth {
+                SenderHealth {
+                    healthy: true,
+                    message: String::new(),
+                }
+            }
+        }
+
+        /// A valid direct-storage config whose ctfs pool lists `ctfs_server_ids`
+        /// and keeps `target_replicas` replicas of each shard.
+        fn config(ctfs_server_ids: &[&str], target_replicas: u8) -> TraceStorageConfig {
+            let mut servers: Vec<serde_json::Value> = Vec::new();
+            for id in ctfs_server_ids {
+                if !servers.iter().any(|server| server["id"] == *id) {
+                    servers.push(serde_json::json!({
+                        "id": id,
+                        "pool": "ctfs-hot",
+                        "endpoint": { "scheme": "http", "base_url": format!("http://{id}.invalid:8443/") },
+                        "credential_ref": { "provider": "env", "key": "CODETRACER_STORE_TOKEN" }
+                    }));
+                }
+            }
+            let config = serde_json::json!({
+                "schema": TRACE_STORAGE_SCHEMA,
+                "service": {
+                    "service_name": "checkout-api",
+                    "environment": "staging",
+                    "instance_id": "checkout-api-1",
+                    "tenant_id": "tenant-a",
+                    "organization_id": "org-a"
+                },
+                "mode": { "direct_storage": { "control_plane_url": "http://control-plane.invalid" } },
+                "enterprise_lease": {
+                    "endpoint_url": "http://control-plane.invalid/api/v1/license/sessions/checkout",
+                    "credential_ref": { "provider": "env", "key": "CODETRACER_ENTERPRISE_LEASE_TOKEN" },
+                    "organization_id": "org-a",
+                    "client_session_id": "direct-storage",
+                    "session_kind": "recording",
+                    "product_name": "CodeTracer On-Prem",
+                    "workload_identity": "checkout-api",
+                    "trace_identity": "checkout-api-1"
+                },
+                "storage_servers": servers,
+                "pools": [
+                    { "id": "ctfs-hot", "purpose": "ctfs", "server_ids": ctfs_server_ids },
+                    { "id": "artifacts-hot", "purpose": "materialized_artifact", "server_ids": [ctfs_server_ids[0]] },
+                    { "id": "manifest-hot", "purpose": "manifest", "server_ids": [ctfs_server_ids[0]] }
+                ],
+                "split_policy": { "enabled": true, "max_segment_bytes": 67108864, "checkpoint_aligned": true },
+                "shard_policy": { "enabled": false, "shard_count": 1, "block_range_bytes": 8388608 },
+                "materialized_artifact_policy": { "pool": "artifacts-hot", "max_artifact_bytes": 104857600 },
+                "replication": { "min_replicas": 1, "target_replicas": target_replicas, "placement": "distinct_servers" },
+                "retention": { "retained_for_days": 30, "delete_after_days": 90 }
+            });
+            let config = TraceStorageConfig::from_json(&config.to_string()).unwrap();
+            config.validate().unwrap();
+            config
+        }
+
+        /// Writes `count` non-empty slice files under `dir` and returns their paths.
+        fn slices(dir: &Path, count: usize) -> Vec<String> {
+            (0..count)
+                .map(|index| {
+                    let path = dir.join(format!("slice_{index:04}.ct"));
+                    fs::write(&path, format!("slice-{index}-bytes")).unwrap();
+                    path.to_string_lossy().into_owned()
+                })
+                .collect()
+        }
+
+        /// The servers each slice's shards name as replica holders, per slice.
+        fn replica_holders(segments: &[ShardedCtfsSegment]) -> Vec<Vec<Vec<String>>> {
+            segments
+                .iter()
+                .map(|segment| {
+                    segment
+                        .shards
+                        .iter()
+                        .map(|shard| shard.replicas.iter().map(|replica| replica.placement.server_id.clone()).collect())
+                        .collect()
+                })
+                .collect()
+        }
+
+        #[test]
+        fn a_two_server_pool_with_one_target_replica_stores_and_names_one_replica_per_shard() {
+            let config = config(&["store-a", "store-b"], 1);
+            let dir = tempfile::tempdir().unwrap();
+            let (ctfs_pool, replica_servers) = ctfs_replica_servers(&config).unwrap();
+            let mut transport = FakeTransport::default();
+
+            let (segments, bytes_written) = upload_slices(
+                &mut transport,
+                ctfs_pool,
+                &replica_servers,
+                "traces/tenant-a/rec/direct",
+                &slices(dir.path(), 1),
+            )
+            .unwrap();
+
+            assert_eq!(
+                transport.uploads,
+                [(
+                    "store-a".to_string(),
+                    "traces/tenant-a/rec/direct/segment_0000_replica_store-a.ct".to_string()
+                )]
+            );
+            assert_eq!(replica_holders(&segments), [[["store-a"]]]);
+            let replica = &segments[0].shards[0].replicas[0];
+            assert_eq!(replica.placement.pool, "ctfs-hot");
+            assert_eq!(
+                replica.uri,
+                "http://store-a.invalid:8443/traces/tenant-a/rec/direct/segment_0000_replica_store-a.ct"
+            );
+            assert_eq!(bytes_written, "slice-0-bytes".len() as u64);
+        }
+
+        #[test]
+        fn each_slice_is_stored_on_the_first_target_replicas_distinct_servers_the_pool_lists() {
+            // Three distinct servers, one listed twice; two replicas per shard.
+            let config = config(&["store-b", "store-b", "store-a", "store-c"], 2);
+            let dir = tempfile::tempdir().unwrap();
+            let (ctfs_pool, replica_servers) = ctfs_replica_servers(&config).unwrap();
+            let mut transport = FakeTransport::default();
+
+            let (segments, _) = upload_slices(&mut transport, ctfs_pool, &replica_servers, "p", &slices(dir.path(), 2)).unwrap();
+
+            let stored: Vec<(&str, &str)> = transport.uploads.iter().map(|(server, key)| (server.as_str(), key.as_str())).collect();
+            assert_eq!(
+                stored,
+                [
+                    ("store-b", "p/segment_0000_replica_store-b.ct"),
+                    ("store-a", "p/segment_0000_replica_store-a.ct"),
+                    ("store-b", "p/segment_0001_replica_store-b.ct"),
+                    ("store-a", "p/segment_0001_replica_store-a.ct"),
+                ]
+            );
+            assert_eq!(replica_holders(&segments), [[["store-b", "store-a"]], [["store-b", "store-a"]]]);
+        }
+
+        #[test]
+        fn a_pool_with_fewer_distinct_servers_than_target_replicas_is_refused() {
+            let config = config(&["store-a", "store-a"], 2);
+
+            let error = ctfs_replica_servers(&config).unwrap_err();
+
+            assert_eq!(error, "ctfs storage pool has 1 distinct server(s) but target_replicas is 2");
+        }
     }
 }
 

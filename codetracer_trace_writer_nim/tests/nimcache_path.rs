@@ -62,3 +62,27 @@ fn unix_budget_counts_bytes_instead_of_unicode_characters() {
     let (_, fallback) = nimcache_path::select(Path::new(&temp), Path::new("/tmp"), 1);
     assert!(fallback);
 }
+
+#[test]
+fn a_fallback_exactly_at_the_budget_is_accepted() {
+    // Root + component + `/ctnw/` + 16 hex digits = 100 native units.
+    let component = "y".repeat(nimcache_path::MAX_CACHE_PATH - root().as_os_str().len() - 22);
+    let fallback = root().join(&component);
+    let overlong = root().join("x".repeat(120));
+    let (path, fell_back) = nimcache_path::select(&overlong, &fallback, 1);
+    assert_eq!(path, fallback.join("ctnw/0000000000000001"));
+    assert!(fell_back);
+}
+
+#[test]
+fn a_relative_temp_directory_is_measured_where_it_resolves() {
+    // Spelled, `<component>/ctnw/<16 hex digits>` is exactly the budget; under
+    // the current directory it is longer, so the fallback is chosen.
+    let relative = "r".repeat(nimcache_path::MAX_CACHE_PATH - 22);
+    let (path, fell_back) = nimcache_path::select(Path::new(&relative), &root().join("tmp"), 3);
+    assert_eq!(path, root().join("tmp/ctnw/0000000000000003"));
+    assert!(fell_back);
+
+    let (path, _) = nimcache_path::select(Path::new("scratch"), &root().join("tmp"), 3);
+    assert!(path.is_absolute(), "{} would be resolved by the compiler, not here", path.display());
+}

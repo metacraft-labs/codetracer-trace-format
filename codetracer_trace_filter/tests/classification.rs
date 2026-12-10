@@ -368,6 +368,129 @@ fn a_file_outside_every_project_has_no_relative_path_or_module_even_after_an_inl
     }
 }
 
+/// A `file:` selector may be an absolute path. An inline filter has no project
+/// root to make it relative to, so it selects the file at that path, whether
+/// or not a project's filter follows it.
+#[test]
+fn an_absolute_file_selector_in_an_inline_filter_selects_its_file_outside_every_project() {
+    let project = Project::new();
+    let project_filter = project.filter("trace-filter.toml", &filter_body("project", TRACE_ALL));
+    for selector in [
+        "file:/opt/tools/deploy.py",
+        "file:literal:/opt/tools/deploy.py",
+        "file:glob:/opt/tools/**",
+    ] {
+        let builtin = filter_body("builtin", &skip_rule(selector));
+        let inline = [("builtin-default", builtin.as_str())];
+        let chains = [
+            ("an inline filter alone", TraceFilterConfig::from_inline_and_paths(&inline, &[])),
+            (
+                "an inline filter, then the project's",
+                TraceFilterConfig::from_inline_and_paths(&inline, std::slice::from_ref(&project_filter)),
+            ),
+        ];
+        for (chain, config) in chains {
+            let classifier = Classifier::new(config.expect("chain loads"));
+            let exec = |file: &str| classifier.classify(&ScopeQuery::new(file)).exec();
+            assert_eq!(exec("/opt/tools/deploy.py"), ExecDecision::Skip, "{selector}, {chain}: selects its file");
+            assert_eq!(exec("/opt/other/deploy.py"), ExecDecision::Trace, "{selector}, {chain}: selects no other");
+        }
+    }
+}
+
+/// A file outside every project is matched by its absolute path, with or
+/// without an inline filter in the chain, never by a path made relative to
+/// the inline filter's empty root.
+#[test]
+fn file_selectors_see_a_file_outside_every_project_by_its_absolute_path() {
+    let project = Project::new();
+    let builtin = filter_body("builtin", TRACE_ALL);
+    let inline = [("builtin-default", builtin.as_str())];
+    let project_filter = project.filter("trace-filter.toml", &filter_body("project", &skip_rule("file:regex:^/opt/tools/")));
+    let chains = [
+        (
+            "the project's filter alone",
+            TraceFilterConfig::from_paths(std::slice::from_ref(&project_filter)),
+        ),
+        (
+            "an inline filter, then the project's",
+            TraceFilterConfig::from_inline_and_paths(&inline, std::slice::from_ref(&project_filter)),
+        ),
+    ];
+    for (chain, config) in chains {
+        let classifier = Classifier::new(config.expect("chain loads"));
+        let exec = |file: &str| classifier.classify(&ScopeQuery::new(file)).exec();
+        assert_eq!(exec("/opt/tools/deploy.py"), ExecDecision::Skip, "{chain}");
+        assert_eq!(exec("/srv/opt/tools/deploy.py"), ExecDecision::Trace, "{chain}");
+    }
+}
+
+/// A relative file name has no root, so an inline filter's empty root still
+/// takes it as relative: only absolute paths are outside its reach.
+#[test]
+fn an_inline_filter_still_takes_a_relative_file_name_as_relative() {
+    let builtin = filter_body("builtin", TRACE_ALL);
+    let config = TraceFilterConfig::from_inline_and_paths(&[("builtin-default", builtin.as_str())], &[]).expect("filter loads");
+    let classifier = Classifier::new(config);
+
+    let relative = classifier.classify(&ScopeQuery::new("app/foo.py"));
+    assert_eq!(relative.relative_path(), Some("app/foo.py"));
+    assert_eq!(relative.module_name(), Some("app.foo"));
+
+    let frozen = classifier.classify(&ScopeQuery::new("<frozen importlib._bootstrap>"));
+    assert_eq!(frozen.relative_path(), Some("<frozen importlib._bootstrap>"));
+    assert_eq!(frozen.module_name(), None, "not a dotted identifier");
+}
+
+/// The shape of the Python recorder's builtin default: its secret redaction
+/// hangs off a rule that selects every package.
+const SECRET_REDACTING_BUILTIN: &str = r#"
+[scope]
+default_exec = "trace"
+default_value_action = "allow"
+
+[[scope.rules]]
+selector = "pkg:glob:*"
+
+[[scope.rules.value_patterns]]
+selector = 'local:regex:(?i).*(pass(word)?|token|secret).*'
+action = "redact"
+"#;
+
+/// The classifier derives no module for a file outside every project, so a
+/// recorder whose redaction hangs off `pkg:` rules names the module itself and
+/// classifies again with it as the module hint. The Python recorder does so
+/// from the file's package layout, which yields at least the file's stem. The
+/// builtin's redaction then reaches the file.
+#[test]
+fn a_secret_in_a_file_outside_every_project_is_redacted_through_the_module_hint() {
+    let project = Project::new();
+    let builtin = filter_body("builtin", SECRET_REDACTING_BUILTIN);
+    let project_filter = project.filter("trace-filter.toml", &filter_body("project", TRACE_ALL));
+    let config = TraceFilterConfig::from_inline_and_paths(&[("builtin-default", builtin.as_str())], &[project_filter]).expect("chain loads");
+    let classifier = Classifier::new(config);
+    let tool = "/opt/tools/deploy.py";
+
+    let first = classifier.classify(&ScopeQuery::new(tool).with_qualname("main"));
+    assert_eq!(first.relative_path(), None, "the file is outside every project");
+    assert_eq!(first.module_name(), None, "so the classifier derives no module for it");
+
+    let resolution = classifier.classify(&ScopeQuery::new(tool).with_qualname("main").with_module_hint("deploy"));
+    let policy = resolution.value_policy();
+    assert_eq!(
+        policy.decide(ValueKind::Local, "password"),
+        ValueAction::Redact,
+        "the builtin redacts the secret"
+    );
+    assert_eq!(
+        policy.decide(ValueKind::Local, "api_token"),
+        ValueAction::Redact,
+        "the builtin redacts the secret"
+    );
+    assert_eq!(policy.decide(ValueKind::Local, "user"), ValueAction::Allow);
+    assert_eq!(resolution.module_name(), Some("deploy"));
+}
+
 #[test]
 fn dot_segments_in_a_scope_path_are_resolved() {
     let project = Project::new();

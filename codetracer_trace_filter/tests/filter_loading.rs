@@ -4,11 +4,12 @@
 
 mod common;
 
+use codetracer_trace_filter::loader::{detect_project_root, normalize_glob_pattern};
 use codetracer_trace_filter::{
     Classifier, ErrorCode, ExecDirective, FilterError, FilterSummary, IoConfig, IoStream, TraceFilterConfig, ValueAction, ValueKind,
 };
 use common::{classify, filter_body, meta, Project};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A `[scope]` table stating both defaults.
 fn scope(exec: &str, value: &str) -> String {
@@ -251,6 +252,19 @@ const BUILTIN_SHA256: &str = "2b2b7b748ff81ae07761bf47d2b179a3630a22f2f08132bd95
 const PROJECT: &str = "[meta]\nname = \"project\"\nversion = 1\n\n[scope]\ndefault_exec = \"inherit\"\ndefault_value_action = \"inherit\"\n";
 /// `sha256sum` of [`PROJECT`].
 const PROJECT_SHA256: &str = "7f3ab45f3bcec9a08117a77d6a2580dbebf98ef2496f449c27ebca1ff1772c20";
+
+/// With no project root (an inline filter's, or that of a filter named by a
+/// bare file name) an absolute glob pattern keeps its root; a project root
+/// still makes a pattern under it relative.
+#[test]
+fn with_no_project_root_an_absolute_glob_pattern_stays_absolute() {
+    let no_root = Path::new("");
+    assert_eq!(detect_project_root(Path::new("<inline:builtin-default>")), PathBuf::new());
+    assert_eq!(detect_project_root(Path::new("trace-filter.toml")), PathBuf::new());
+    assert_eq!(normalize_glob_pattern("/opt/tools/**", no_root).expect("normalises"), "/opt/tools/**");
+    assert_eq!(normalize_glob_pattern("app/**", no_root).expect("normalises"), "app/**");
+    assert_eq!(normalize_glob_pattern("/proj/app/**", Path::new("/proj")).expect("normalises"), "app/**");
+}
 
 fn entries(summary: &FilterSummary) -> Vec<(PathBuf, String, String, u32)> {
     summary

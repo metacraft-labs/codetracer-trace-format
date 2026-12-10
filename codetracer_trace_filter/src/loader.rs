@@ -314,32 +314,40 @@ pub fn normalize_scope_selector(selector: Selector, project_root: &Path, locatio
 }
 
 pub fn normalize_file_selector(path: &Path, project_root: &Path, pattern: &str, location: &str) -> FilterResult<String> {
-    let path = if path.is_absolute() {
-        match path.strip_prefix(project_root) {
-            Ok(relative) => relative.to_path_buf(),
-            // Spec § 4: a `file` selector names an absolute or a repo-relative
-            // path. An absolute one outside the project root stays absolute,
-            // with its `.` and `..` resolved, written as the classifier writes
-            // the absolute path of a scope, which is what it is matched against.
-            Err(_) => {
-                let mut absolute = PathBuf::new();
-                for component in path.components() {
-                    match component {
-                        // `..` at the root stays at the root.
-                        Component::ParentDir => {
-                            absolute.pop();
-                        }
-                        component => absolute.push(component),
-                    }
+    if path.is_absolute() {
+        // A path under the project root as written is made relative to it.
+        let as_written = path
+            .strip_prefix(project_root)
+            .ok()
+            .and_then(|relative| normalize_components(relative, pattern, location).ok());
+        if let Some(relative) = as_written {
+            return Ok(pathbuf_to_posix(&relative));
+        }
+
+        // Spec § 4: a `file` selector names an absolute or a repo-relative
+        // path, so any other absolute path is accepted too. It is placed with
+        // its `.` and `..` resolved: made relative to the project root if it
+        // lies under it, and otherwise kept absolute, written as the
+        // classifier writes the absolute path of a scope (`normalise_to_posix`),
+        // which is what it is matched against for a scope outside every
+        // project root.
+        let mut absolute = PathBuf::new();
+        for component in path.components() {
+            match component {
+                // `..` at the root stays at the root.
+                Component::ParentDir => {
+                    absolute.pop();
                 }
-                return Ok(normalise_to_posix(&absolute).unwrap_or_default());
+                component => absolute.push(component),
             }
         }
-    } else {
-        path.to_path_buf()
-    };
+        return Ok(match absolute.strip_prefix(project_root) {
+            Ok(relative) => pathbuf_to_posix(relative),
+            Err(_) => normalise_to_posix(&absolute).unwrap_or_default(),
+        });
+    }
 
-    let normalized = normalize_components(&path, pattern, location)?;
+    let normalized = normalize_components(path, pattern, location)?;
     Ok(pathbuf_to_posix(&normalized))
 }
 

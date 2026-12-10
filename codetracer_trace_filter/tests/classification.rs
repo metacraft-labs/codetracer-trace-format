@@ -412,8 +412,9 @@ fn an_absolute_file_selector_outside_the_project_loads_and_selects_the_file_it_n
     let outside_file = path_str(&lib.join("outside.py"));
     let dotted = path_str(&lib.join("..").join("lib").join(".").join("outside.py"));
     let mut selectors = vec![format!("file:literal:{outside_file}"), format!("file:literal:{dotted}")];
-    // A POSIX path has no drive letter, whose colon the selector grammar
-    // reads as a separator, so it can be written as a glob too.
+    // Glob forms only for a POSIX path: the colon after a Windows drive
+    // letter would end the match type of `file:C:\…`, and the loader writes
+    // a glob selector back without its `glob:`.
     if cfg!(unix) {
         selectors.push(format!("file:{outside_file}"));
         selectors.push(format!("file:glob:{}/*.py", path_str(&lib)));
@@ -452,6 +453,58 @@ fn an_absolute_file_selector_outside_the_project_loads_and_selects_the_file_it_n
             );
         }
     }
+}
+
+/// An absolute `file:` selector is placed inside or outside the project with
+/// its `.` and `..` resolved, so a `..` that crosses the project root, in
+/// either direction, still selects the file the path names.
+#[test]
+fn an_absolute_file_selector_whose_dot_segments_cross_the_project_root_selects_the_file_it_names() {
+    let project = Project::new();
+    let elsewhere = tempfile::tempdir_in(project.root().parent().expect("the project has a parent")).expect("tempdir");
+    let project_name = project.root().file_name().expect("the project has a name");
+    let elsewhere_name = elsewhere.path().file_name().expect("the directory has a name");
+    let load = |selector: &str| {
+        let config = project
+            .load(&skip_rule(selector))
+            .unwrap_or_else(|err| panic!("{selector} is refused: {err}"));
+        Classifier::new(config)
+    };
+
+    // Into the project from outside it, and out of it and back.
+    for into_project in [
+        elsewhere.path().join("..").join(project_name),
+        project.root().join("..").join(project_name),
+    ] {
+        let selector = format!("file:literal:{}", path_str(&into_project.join("app").join("foo.py")));
+        let classifier = load(&selector);
+        assert_eq!(
+            classify(&classifier, &project, "app/foo.py", None).exec(),
+            ExecDecision::Skip,
+            "{selector} does not select the project file it names"
+        );
+        assert_eq!(
+            classify(&classifier, &project, "app/bar.py", None).exec(),
+            ExecDecision::Trace,
+            "{selector} selected app/bar.py"
+        );
+    }
+
+    // Out of the project into another directory.
+    let outside_file = path_str(&elsewhere.path().join("lib").join("outside.py"));
+    let out_of_project = project.root().join("..").join(elsewhere_name).join("lib").join("outside.py");
+    let selector = format!("file:literal:{}", path_str(&out_of_project));
+    let classifier = load(&selector);
+    assert_eq!(
+        classifier.classify(&ScopeQuery::new(&outside_file)).exec(),
+        ExecDecision::Skip,
+        "{selector} does not select the file it names"
+    );
+    assert_eq!(
+        classify(&classifier, &project, "lib/outside.py", None).exec(),
+        ExecDecision::Trace,
+        "{selector} selected lib/outside.py inside the project"
+    );
 }
 
 #[test]

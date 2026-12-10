@@ -6,7 +6,7 @@ mod common;
 use codetracer_trace_filter::engine::{is_valid_module_name, module_from_relative};
 use codetracer_trace_filter::{Classifier, ErrorCode, ExecDecision, ScopeQuery, TraceFilterConfig, ValueAction, ValueKind};
 use common::{classify, filter_body, path_str, toml_string, Project};
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 
 /// Trace everything and allow every value; no rules.
 const TRACE_ALL: &str = "[scope]\ndefault_exec = \"trace\"\ndefault_value_action = \"allow\"\n";
@@ -395,6 +395,60 @@ fn a_file_selector_outside_the_project_selects_the_file_it_names_or_is_refused()
                 classifier.classify(&ScopeQuery::new(&outside_file)).exec(),
                 ExecDecision::Skip,
                 "{selector} does not select the file it names"
+            );
+        }
+    }
+}
+
+/// Spec § 4: a `file:` selector names an absolute or a repo-relative path.
+/// An absolute path outside the project root loads, and selects the file it
+/// names: no other file, and none inside the project. Its `.` and `..`
+/// segments are resolved, as in every other `file:` selector.
+#[test]
+fn an_absolute_file_selector_outside_the_project_loads_and_selects_the_file_it_names() {
+    let project = Project::new();
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let lib = elsewhere.path().join("lib");
+    let outside_file = path_str(&lib.join("outside.py"));
+    let dotted = path_str(&lib.join("..").join("lib").join(".").join("outside.py"));
+    let mut selectors = vec![format!("file:literal:{outside_file}"), format!("file:literal:{dotted}")];
+    // A POSIX path has no drive letter, whose colon the selector grammar
+    // reads as a separator, so it can be written as a glob too.
+    if cfg!(unix) {
+        selectors.push(format!("file:{outside_file}"));
+        selectors.push(format!("file:glob:{}/*.py", path_str(&lib)));
+    }
+    let elsewhere_other = path_str(&elsewhere.path().join("other").join("outside.py"));
+    // The outside path without its root, read as a path of the project.
+    let rootless = lib
+        .join("outside.py")
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    for selector in &selectors {
+        let config = project
+            .load(&skip_rule(selector))
+            .unwrap_or_else(|err| panic!("{selector} is refused: {err}"));
+        let classifier = Classifier::new(config);
+        assert_eq!(
+            classifier.classify(&ScopeQuery::new(&outside_file)).exec(),
+            ExecDecision::Skip,
+            "{selector} does not select the file it names"
+        );
+        assert_eq!(
+            classifier.classify(&ScopeQuery::new(&elsewhere_other)).exec(),
+            ExecDecision::Trace,
+            "{selector} selected {elsewhere_other}"
+        );
+        for inside in ["outside.py", "lib/outside.py", rootless.as_str()] {
+            assert_eq!(
+                classify(&classifier, &project, inside, None).exec(),
+                ExecDecision::Trace,
+                "{selector} selected {inside} inside the project"
             );
         }
     }

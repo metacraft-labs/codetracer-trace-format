@@ -4,6 +4,7 @@
 //! `codetracer-trace-format-spec/Trace-Filters.md` § 4 and the chain
 //! composition rules from § 5.
 
+use crate::engine::normalise_to_posix;
 use crate::error::FilterResult;
 use crate::model::{ExecDirective, FilterMeta, FilterSource, IoConfig, IoStream, ScopeRule, TraceFilterConfig, ValueAction, ValuePattern};
 use crate::selector::{MatchType, Selector, SelectorKind};
@@ -314,16 +315,26 @@ pub fn normalize_scope_selector(selector: Selector, project_root: &Path, locatio
 
 pub fn normalize_file_selector(path: &Path, project_root: &Path, pattern: &str, location: &str) -> FilterResult<String> {
     let path = if path.is_absolute() {
-        path.strip_prefix(project_root)
-            .map_err(|_| {
-                filter_invalid!(
-                    "file selector '{}' in {} must reside within project root '{}'",
-                    pattern,
-                    location,
-                    project_root.display()
-                )
-            })?
-            .to_path_buf()
+        match path.strip_prefix(project_root) {
+            Ok(relative) => relative.to_path_buf(),
+            // Spec § 4: a `file` selector names an absolute or a repo-relative
+            // path. An absolute one outside the project root stays absolute,
+            // with its `.` and `..` resolved, written as the classifier writes
+            // the absolute path of a scope, which is what it is matched against.
+            Err(_) => {
+                let mut absolute = PathBuf::new();
+                for component in path.components() {
+                    match component {
+                        // `..` at the root stays at the root.
+                        Component::ParentDir => {
+                            absolute.pop();
+                        }
+                        component => absolute.push(component),
+                    }
+                }
+                return Ok(normalise_to_posix(&absolute).unwrap_or_default());
+            }
+        }
     } else {
         path.to_path_buf()
     };

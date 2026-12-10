@@ -94,7 +94,11 @@ pub(crate) fn read_published(reader: &mut codetracer_ctfs::CtfsReader, stem: &st
             let at = 4 + (idx.len() - 4) / 8 * 8 - 8;
             u64::from_le_bytes(idx[at..at + 8].try_into().expect("eight bytes"))
         });
-        if retried || last.is_none_or(|o| o as usize <= dat.len()) {
+        // The last entry's chunk starts at or past the end of the data member
+        // read when the member's root entry was read before the writer
+        // published that chunk: a chunk of a growing container is a zstd
+        // frame, never empty.
+        if retried || last.is_none_or(|o| (o as usize) < dat.len()) {
             return Ok((dat, idx));
         }
         reader.refresh().map_err(|e| e.to_string())?;

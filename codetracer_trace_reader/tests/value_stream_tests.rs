@@ -200,44 +200,125 @@ fn fetching_one_step_decompresses_only_its_chunk() {
 // that stream off drops every value it is given; the switch was removed with
 // the mode.
 
-#[test]
-fn forward_compat_chunk_records_decode_unknown_tags() {
-    use codetracer_trace_reader::value_stream_reader::decode_chunk_records;
+/// The tag the refusal tests plant: past every tag this reader knows (0–9),
+/// so it is length-prefixed and the codec frames it as
+/// `ValueStreamEvent::Unknown`.
+const UNKNOWN_TAG: u8 = 42;
 
-    let rec = ValueRecordEntry {
-        events: vec![
-            ValueStreamEvent::StepValues {
-                values: vec![(1, vec![0x01, 0x02])],
-            },
-            ValueStreamEvent::Unknown {
-                tag: 15,
-                payload: vec![0xAA, 0xBB, 0xCC],
-            },
-        ],
+/// Copy the container at `ct` to `name`, with `values.dat`/`values.idx`
+/// re-encoded from `records` by the writer's own value-stream encoder. Every
+/// other member is copied byte for byte.
+fn rewrite_values(ct: &Path, name: &str, records: &[ValueRecordEntry]) -> std::path::PathBuf {
+    use codetracer_ctfs::{CtfsReader, CtfsWriter};
+    use codetracer_trace_writer::value_stream::encode_value_stream;
+
+    let mut r = CtfsReader::open(ct).unwrap();
+    let chunk_size = {
+        let idx = r.read_file("values.idx").unwrap();
+        u32::from_le_bytes(idx[..4].try_into().unwrap()) as usize
     };
+    let encoded = encode_value_stream(records, chunk_size, 3).unwrap();
+    let out = ct.with_file_name(name);
+    let mut c = CtfsWriter::create(&out, r.block_size(), 63).unwrap();
+    for member in r.list_files() {
+        let bytes = match member.as_str() {
+            "values.dat" => encoded.dat.clone(),
+            "values.idx" => encoded.idx.clone(),
+            _ => r.read_file(&member).unwrap(),
+        };
+        let h = c.add_file(&member).unwrap();
+        c.write(h, &bytes).unwrap();
+    }
+    c.close().unwrap();
+    out
+}
 
-    let mut uncompressed = Vec::new();
-    let mut rec_bytes = Vec::new();
-    rec.encode(&mut rec_bytes);
+/// A Rust-written trace's value records, and the index of the first record
+/// holding at least two events, so an event can be planted BETWEEN two known
+/// ones.
+fn records_with_a_two_event_record(ct: &Path) -> (Vec<ValueRecordEntry>, usize) {
+    let mut vs = codetracer_trace_reader::value_stream_reader::open_value_stream(ct).unwrap().unwrap();
+    let records = vs.read_all().unwrap();
+    let at = records
+        .iter()
+        .position(|r| r.events.len() >= 2)
+        .expect("the fixture trace has a record with two or more value events");
+    (records, at)
+}
 
-    // varint len + rec_bytes
-    let mut val = rec_bytes.len() as u64;
-    loop {
-        let mut byte = (val & 0x7f) as u8;
-        val >>= 7;
-        if val != 0 {
-            byte |= 0x80;
-        }
-        uncompressed.push(byte);
-        if val == 0 {
-            break;
+/// Every finalized entry point over the container at `ct`.
+fn read_every_way(ct: &Path) -> [Result<String, String>; 3] {
+    use codetracer_ctfs::CtfsReader;
+    use codetracer_trace_reader::split_stream_reader::{read_trace_from_split_streams, read_trace_with_details};
+
+    let loaded = codetracer_trace_reader::create_trace_reader(codetracer_trace_reader::TraceEventsFileFormat::Ctfs)
+        .load_trace_events(ct)
+        .map(|events| format!("{events:?}"))
+        .map_err(|e| e.to_string());
+    let plain = read_trace_from_split_streams(&mut CtfsReader::open(ct).unwrap()).map(|events| format!("{events:?}"));
+    let detailed = read_trace_with_details(&mut CtfsReader::open(ct).unwrap()).map(|t| format!("{:?}", t.events));
+    [loaded, plain, detailed]
+}
+
+/// `trace-events.md` §"Forward Compatibility and Self-Delimiting Events",
+/// item 2: a value event whose tag the reader does not know refuses the trace.
+/// The read returns an error naming the member, the record, the tag and the
+/// versions the trace names, and no events: a trace shown without the unknown
+/// event would be shown as if it were whole, and the events after it may
+/// depend on it.
+#[test]
+fn an_unknown_value_event_tag_refuses_the_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let ct = write_trace(&dir, 4);
+    let (mut records, at) = records_with_a_two_event_record(&ct);
+    records[at].events.insert(
+        1,
+        ValueStreamEvent::Unknown {
+            tag: UNKNOWN_TAG,
+            payload: vec![0xAA, 0xBB, 0xCC],
+        },
+    );
+    let refused = rewrite_values(&ct, "unknown-tag.ct", &records);
+
+    for (way, result) in ["load_trace_events", "read_trace_from_split_streams", "read_trace_with_details"]
+        .iter()
+        .zip(read_every_way(&refused))
+    {
+        let err = match result {
+            Ok(events) => panic!("{way}: a trace with a tag-{UNKNOWN_TAG} value event was read: {events}"),
+            Err(e) => e,
+        };
+        for needle in [
+            "values.dat".to_string(),
+            format!("record {at}"),
+            format!("tag {UNKNOWN_TAG}"),
+            "container version 5".to_string(),
+            "meta.dat version 7".to_string(),
+            "newer reader".to_string(),
+        ] {
+            assert!(err.contains(&needle), "{way}: the refusal does not name `{needle}`: {err}");
         }
     }
-    uncompressed.extend_from_slice(&rec_bytes);
+}
 
-    let compressed = zstd::encode_all(&uncompressed[..], 1).unwrap();
-    let decoded_records = decode_chunk_records(&compressed).unwrap();
-    assert_eq!(decoded_records.len(), 1);
-    assert_eq!(decoded_records[0].events.len(), 2);
-    assert_eq!(decoded_records[0].events, rec.events);
+/// The control for the refusal: the same trace, re-encoded through the same
+/// path with only the tags the reader knows, reads, and reads as the trace the
+/// writer wrote.
+#[test]
+fn a_trace_with_known_value_event_tags_only_still_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let ct = write_trace(&dir, 4);
+    let (records, _) = records_with_a_two_event_record(&ct);
+    let control = rewrite_values(&ct, "known-tags.ct", &records);
+
+    let original = read_every_way(&ct);
+    for (way, (got, want)) in ["load_trace_events", "read_trace_from_split_streams", "read_trace_with_details"]
+        .iter()
+        .zip(read_every_way(&control).into_iter().zip(original))
+    {
+        let got = got.unwrap_or_else(|e| panic!("{way}: the known-tags control was refused: {e}"));
+        let want = want.unwrap_or_else(|e| panic!("{way}: the writer's own trace was refused: {e}"));
+        assert_eq!(got, want, "{way}: the re-encoded control reads differently from the writer's trace");
+        assert!(got.contains("Value("), "{way}: the control carries no values: {got}");
+    }
 }

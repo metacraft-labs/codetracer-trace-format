@@ -96,6 +96,8 @@ pub struct CtfsReader {
     /// For a compact-profile container, the image offset of each entry's
     /// bytes (`entries[i].size` of them); `None` for a full-profile one.
     compact_offsets: Option<Vec<u64>>,
+    /// The container version its header declares: 5 or 6.
+    version: u8,
     profile: Profile,
     whole_file_compression: WholeFileCompression,
     compression: CompressionMethod,
@@ -138,6 +140,7 @@ impl CtfsReader {
             block_size: ext_header.block_size,
             entries,
             compact_offsets: None,
+            version: header.version,
             profile: Profile::Full,
             whole_file_compression: WholeFileCompression::None,
             compression: header.compression,
@@ -179,6 +182,7 @@ impl CtfsReader {
                     block_size: 0,
                     entries,
                     compact_offsets: Some(directory.iter().map(|e| e.offset).collect()),
+                    version: compact::VERSION_6,
                     profile,
                     whole_file_compression: compression,
                     compression: CompressionMethod::None,
@@ -221,6 +225,7 @@ impl CtfsReader {
                 block_size: self.block_size,
                 entries: self.entries.clone(),
                 compact_offsets: self.compact_offsets.clone(),
+                version: self.version,
                 profile: self.profile,
                 whole_file_compression: self.whole_file_compression,
                 compression: self.compression,
@@ -236,6 +241,7 @@ impl CtfsReader {
             block_size: ext_header.block_size,
             entries,
             compact_offsets: None,
+            version: header.version,
             profile: Profile::Full,
             whole_file_compression,
             compression: header.compression,
@@ -316,6 +322,13 @@ impl CtfsReader {
 
     fn followed_refusal(why: String) -> CtfsError {
         CtfsError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, why))
+    }
+
+    /// The container version the header declares (`ctfs-container.md` §1):
+    /// 5, or 6 in either profile. A reader that refuses a trace it cannot
+    /// read names it, so that the refusal says which format produced it.
+    pub fn version(&self) -> u8 {
+        self.version
     }
 
     /// The body layout the container declares: [`Profile::Full`] for every

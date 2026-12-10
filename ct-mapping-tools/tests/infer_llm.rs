@@ -653,6 +653,18 @@ fn only_the_first_json_fence_is_parsed() {
     assert_eq!(rows(&result), [("a".to_string(), "alpha".to_string(), 0.9)]);
 }
 
+/// The whole reply is parsed as JSON only when it has no ```json fence, so
+/// a fenced block that does not parse is an error even when the whole reply
+/// happens to be JSON.
+#[test]
+fn a_json_fence_that_does_not_parse_is_an_error() {
+    let text = "{\"renames\": [{\"from\": \"a\", \"to\": \"alpha\", \"confidence\": 0.9}], \"note\": \"```json not json```\"}";
+    assert!(serde_json::from_str::<Value>(text).is_ok(), "the whole reply is JSON");
+    let body = json!({"content": [{"type": "text", "text": text}]});
+    let err = infer_with_body(body.to_string(), InferLlmOptions::default()).unwrap_err();
+    assert!(matches!(err, InferLlmError::JsonParseError(_)), "got {err:?}");
+}
+
 #[test]
 fn a_response_body_that_is_not_json_is_a_json_parse_error() {
     let err = infer_with_body("<html>gateway hiccup</html>".to_string(), InferLlmOptions::default()).unwrap_err();

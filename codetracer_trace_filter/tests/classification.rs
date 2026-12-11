@@ -425,19 +425,11 @@ exec = "skip"
     assert_eq!(exec("lib/os_path.py"), ExecDecision::Trace);
 }
 
-// EXPECTED FAILURE (strict). Everything after a selector's second colon is
-// its pattern, so `file:literal:glob:x.py` names a file called `glob:x.py`.
-// The loader strips a leading `glob:` from a `file:` pattern and matches the
-// rest, so the selector picks `x.py` instead.
-//
-// `should_panic` is pinned to the unique message of the property assertion,
-// so the test stays green only while the defect is present:
-// * fixed: nothing panics, and libtest fails it ("did not panic");
-// * fixture broken: the panic message differs, and libtest fails it.
-// When the defect is fixed, remove `should_panic` and keep the assertions.
+/// Everything after a selector's second colon is its pattern, so a `file:`
+/// pattern may itself begin with `glob:`: `file:literal:glob:x.py` names a
+/// file called `glob:x.py`, not `x.py`.
 #[test]
-#[should_panic(expected = "DEFECT STILL PRESENT: a file selector's pattern lost its leading `glob:`")]
-fn expected_failure_everything_after_the_second_colon_is_the_file_pattern() {
+fn everything_after_the_second_colon_is_the_file_pattern() {
     let project = Project::new();
     let classifier = project.classifier(&format!(
         r#"{TRACE_ALL}
@@ -450,17 +442,30 @@ selector = 'file:literal:y.py'
 exec = "skip"
 "#
     ));
+    let exec = |relative: &str| classify(&classifier, &project, relative, None).exec();
     // Fixture: a literal file selector selects the file it names.
+    assert_eq!(exec("y.py"), ExecDecision::Skip, "fixture: file:literal:y.py selects y.py");
+    assert_eq!(exec("x.py"), ExecDecision::Trace, "file:literal:glob:x.py does not select x.py");
+    assert_eq!(exec("glob:x.py"), ExecDecision::Skip, "file:literal:glob:x.py selects glob:x.py");
+}
+
+/// The same holds for the `glob` match type: the pattern of
+/// `file:glob:glob:app/*.py` is `glob:app/*.py`, so it selects the files of a
+/// directory called `glob:app`, not those of `app`.
+#[test]
+fn a_glob_file_pattern_keeps_a_leading_glob() {
+    let project = Project::new();
+    let classifier = project.classifier(&skip_rule("file:glob:glob:app/*.py"));
+    let exec = |relative: &str| classify(&classifier, &project, relative, None).exec();
     assert_eq!(
-        classify(&classifier, &project, "y.py", None).exec(),
-        ExecDecision::Skip,
-        "fixture: file:literal:y.py selects y.py"
-    );
-    // The property.
-    assert_eq!(
-        classify(&classifier, &project, "x.py", None).exec(),
+        exec("app/foo.py"),
         ExecDecision::Trace,
-        "DEFECT STILL PRESENT: a file selector's pattern lost its leading `glob:`"
+        "file:glob:glob:app/*.py does not select app/foo.py"
+    );
+    assert_eq!(
+        exec("glob:app/foo.py"),
+        ExecDecision::Skip,
+        "file:glob:glob:app/*.py selects glob:app/foo.py"
     );
 }
 

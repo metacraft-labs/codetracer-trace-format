@@ -601,7 +601,7 @@ fn test_direct_storage_valid_enterprise_lease_allows_mcr_and_materialized_upload
 fn test_http_direct_storage_transport_uploads_bytes_and_reports_metadata() {
     let (lease_url, lease_server) = start_fake_lease_server(200);
     let (storage_base_url, storage_rx, storage_server) = start_fake_storage_node();
-    let (control_base_url, control_rx, control_plane) = start_fake_direct_finalize_control_plane(storage_base_url.clone());
+    let (control_base_url, control_rx, control_plane) = start_fake_direct_finalize_control_plane(storage_base_url.clone(), "test-token");
     std::env::set_var("CODETRACER_ENTERPRISE_LEASE_TOKEN", "test-token");
 
     let mut config = TraceStorageConfig::from_json(&fixture("storage_config.full.json")).unwrap();
@@ -773,7 +773,13 @@ fn start_fake_storage_node() -> (String, mpsc::Receiver<Vec<u8>>, thread::JoinHa
     (url, rx, handle)
 }
 
-fn start_fake_direct_finalize_control_plane(expected_storage_endpoint_uri: String) -> (String, mpsc::Receiver<String>, thread::JoinHandle<()>) {
+/// The trace-storage service's direct-storage finalize route. It accepts the
+/// lease only from the token that checked it out, so the finalize must
+/// present `expected_bearer` beside the lease ID.
+fn start_fake_direct_finalize_control_plane(
+    expected_storage_endpoint_uri: String,
+    expected_bearer: &'static str,
+) -> (String, mpsc::Receiver<String>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (tx, rx) = mpsc::channel();
@@ -782,6 +788,12 @@ fn start_fake_direct_finalize_control_plane(expected_storage_endpoint_uri: Strin
         let (request_text, body) = read_http_request(&mut stream);
         assert!(request_text.contains("POST /api/v1/direct-storage/traces/recording-http/finalize"));
         assert!(request_text.contains("X-CodeTracer-Enterprise-Lease-Id: lease-m38"));
+        assert!(
+            request_text
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case(&format!("authorization: Bearer {expected_bearer}"))),
+            "the finalize must present the bearer that checked the lease out: {request_text}"
+        );
         let body_text = String::from_utf8(body).unwrap();
         let value: serde_json::Value = serde_json::from_str(&body_text).unwrap();
         let replica = &value["recordingManifest"]["shardedMcrSegments"][0]["shards"][0]["replicas"][0];

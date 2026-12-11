@@ -220,7 +220,6 @@ pub struct Classifier {
     config: Arc<TraceFilterConfig>,
     default_exec: ExecDecision,
     default_value_action: ValueAction,
-    default_value_source: usize,
     rules: Arc<[CompiledScopeRule]>,
 }
 
@@ -229,14 +228,12 @@ impl Classifier {
     pub fn new(config: TraceFilterConfig) -> Self {
         let default_exec = config.default_exec().into();
         let default_value_action = config.default_value_action();
-        let default_value_source = config.default_value_source();
         let rules = compile_rules(config.rules());
 
         Classifier {
             config: Arc::new(config),
             default_exec,
             default_value_action,
-            default_value_source,
             rules,
         }
     }
@@ -273,7 +270,6 @@ impl Classifier {
 
         let mut exec = self.default_exec;
         let mut value_default = self.default_value_action;
-        let mut value_default_source = self.default_value_source;
         let mut patterns: Arc<[CompiledValuePattern]> = Arc::from(Vec::new());
         let mut matched_rule_index = None;
         let mut matched_rule_source = context.source_id;
@@ -286,7 +282,6 @@ impl Classifier {
                 }
                 if let Some(rule_value) = rule.value_default {
                     value_default = rule_value;
-                    value_default_source = rule.source_id;
                 }
                 patterns = rule.value_patterns.clone();
                 matched_rule_index = Some(rule.index);
@@ -295,24 +290,9 @@ impl Classifier {
             }
         }
 
-        // When the resolved default is `Drop`, filter out value patterns
-        // that come from earlier sources than the one that set Drop — those
-        // patterns can't possibly survive the broader Drop policy.
-        let patterns = if value_default == ValueAction::Drop {
-            if patterns.iter().all(|pattern| pattern.source_id >= value_default_source) {
-                patterns
-            } else {
-                let filtered: Vec<CompiledValuePattern> = patterns
-                    .iter()
-                    .filter(|pattern| pattern.source_id >= value_default_source)
-                    .cloned()
-                    .collect();
-                filtered.into()
-            }
-        } else {
-            patterns
-        };
-
+        // The value default decides only the values no pattern matches, also
+        // when it is `drop` and a later filter stated it (spec § 4
+        // "Evaluation order"): it never discards an earlier filter's patterns.
         let value_policy = Arc::new(ValuePolicy::new(value_default, patterns));
 
         ScopeResolution {

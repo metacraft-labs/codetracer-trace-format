@@ -142,6 +142,23 @@ fn an_empty_module_hint_is_ignored() {
     assert_eq!(resolution.object_name(), Some("app.foo.run"));
 }
 
+/// A hint of only whitespace names no package either, so the module still
+/// comes from the path. Any other hint is kept as given, even one that is not
+/// a well-formed package name: that check is the recorder's.
+#[test]
+fn a_blank_module_hint_is_ignored() {
+    let project = Project::new();
+    let classifier = project.classifier(TRACE_ALL);
+    let file = path_str(&project.source("app/foo.py"));
+    for blank in [" ", "\t", " \n "] {
+        let resolution = classifier.classify(&ScopeQuery::new(&file).with_qualname("run").with_module_hint(blank));
+        assert_eq!(resolution.module_name(), Some("app.foo"), "hint {blank:?}");
+        assert_eq!(resolution.object_name(), Some("app.foo.run"), "hint {blank:?}");
+    }
+    let kept = classifier.classify(&ScopeQuery::new(&file).with_qualname("run").with_module_hint("a..b"));
+    assert_eq!(kept.module_name(), Some("a..b"), "a hint that is not blank is kept as given");
+}
+
 /// The hint is the recorder's `pkg` identity (spec § 10), named the way the
 /// recorder names its packages: a Ruby gem name may hold `-`.
 #[test]

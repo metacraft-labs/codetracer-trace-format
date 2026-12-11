@@ -3937,6 +3937,11 @@ impl MetaDatReader {
         unsafe {
             let mut len: usize = 0;
             let ptr = ct_meta_dat_recorder_id(self.handle, &mut len);
+            // The C ABI answers an empty id with NULL and a length of 0, and
+            // a slice may not be built from NULL even when it is empty.
+            if ptr.is_null() {
+                return "";
+            }
             std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len))
         }
     }

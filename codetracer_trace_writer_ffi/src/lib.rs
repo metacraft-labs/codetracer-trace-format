@@ -239,6 +239,24 @@ pub(crate) unsafe fn free_buffer(buf: *mut u8) {
 }
 
 #[cfg(test)]
+mod annotation_documents;
+#[cfg(test)]
+mod column_aware_recording;
+#[cfg(test)]
+mod container_lifecycle;
+#[cfg(test)]
+mod error_buffer;
+#[cfg(test)]
 mod failures_reach_the_caller;
 #[cfg(test)]
+mod meta_dat_buffers;
+#[cfg(test)]
+mod recording_roundtrip;
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod unknown_value_event_tag;
+#[cfg(test)]
+mod value_encoding;
+#[cfg(test)]
+mod writer_refusals;

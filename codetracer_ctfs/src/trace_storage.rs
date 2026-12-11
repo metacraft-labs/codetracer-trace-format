@@ -706,6 +706,33 @@ fn validate_positive(label: &str, value: u64) -> Result<(), SenderError> {
 pub struct EnterpriseLeaseGrant {
     pub lease_id: String,
     pub expires_at: String,
+    /// The bearer token the checkout presented. The direct-storage finalize
+    /// presents it again: a lease ID names a lease but is not a credential,
+    /// and the storage authority accepts a lease only from the token that
+    /// checked it out.
+    pub bearer: LeaseBearer,
+}
+
+/// The bearer token an Enterprise lease was checked out with. Its `Debug`
+/// form never shows the token, so a grant can be logged.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LeaseBearer(String);
+
+impl LeaseBearer {
+    pub fn new(token: impl Into<String>) -> Self {
+        Self(token.into())
+    }
+
+    /// The token itself, for an `Authorization` header.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for LeaseBearer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LeaseBearer(<redacted>)")
+    }
 }
 
 pub trait EnterpriseLeaseChecker {
@@ -779,6 +806,7 @@ impl EnterpriseLeaseChecker for HttpEnterpriseLeaseChecker {
         Ok(EnterpriseLeaseGrant {
             lease_id: json_string(&response, "leaseId")?,
             expires_at: json_string(&response, "expiresAt")?,
+            bearer: LeaseBearer::new(token),
         })
     }
 }
@@ -793,9 +821,11 @@ const LEASE_NONCE_HEADER: &str = "X-CodeTracer-Lease-Nonce";
 /// alphabet the servers accept).
 ///
 /// This sender does not verify the response signature: it only carries the
-/// lease ID to the direct-storage finalize call, and the storage authority
-/// re-validates that lease server-side (active, same tenant, user and trace)
-/// before it accepts the upload, so a forged checkout response gains nothing.
+/// lease ID, with the bearer token that checked the lease out, to the
+/// direct-storage finalize call, and the storage authority re-validates that
+/// lease server-side (checked out by that token, active, same tenant, user and
+/// trace) before it accepts the upload, so a forged checkout response gains
+/// nothing.
 /// Native recording sessions, which do act on the response, verify it.
 fn fresh_lease_nonce() -> Result<String, SenderError> {
     let mut bytes = [0_u8; 32];
@@ -926,6 +956,14 @@ impl DirectStorageTransport for HttpDirectStorageTransport {
     }
 
     fn report_direct_finalize(&mut self, request: &ManagedFinalizeRequest, lease: &EnterpriseLeaseGrant) -> Result<(), SenderError> {
+        // The finalize authenticates as the token that checked the lease
+        // out; without it the storage authority answers 401 and commits
+        // nothing, so refuse before sending anything.
+        if lease.bearer.expose().trim().is_empty() {
+            return Err(SenderError::fatal(
+                "the Enterprise lease grant carries no bearer token, and the direct-storage finalize must present the one that checked the lease out",
+            ));
+        }
         let session = UploadSession {
             session_id: request.manifest.recording_id.clone(),
             s3_key_prefix: format!("traces/{}/{}", self.tenant_id, request.manifest.recording_id),
@@ -972,6 +1010,7 @@ impl DirectStorageTransport for HttpDirectStorageTransport {
         }
         self.agent
             .post(&url)
+            .set("Authorization", &format!("Bearer {}", lease.bearer.expose()))
             .set("X-CodeTracer-Enterprise-Lease-Id", &lease.lease_id)
             .send_json(body)
             .map(|_| ())

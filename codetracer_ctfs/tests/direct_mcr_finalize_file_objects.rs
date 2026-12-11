@@ -43,6 +43,7 @@ const DIGEST_B: &str = "fedcba9876543210fedcba9876543210";
 #[derive(Debug)]
 struct Received {
     request_line: String,
+    authorization: Option<String>,
     body: Vec<u8>,
 }
 
@@ -58,6 +59,10 @@ fn start_stand_in_services() -> (String, mpsc::Receiver<Received>, thread::JoinH
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let (header, body) = read_http_request(&mut stream);
         let request_line = header.lines().next().unwrap_or_default().to_string();
+        let authorization = header.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("authorization").then(|| value.trim().to_string())
+        });
         let (status, answer) = if request_line.starts_with("POST /api/v1/license/sessions/checkout") {
             ("200 OK", r#"{"leaseId":"lease-fo","expiresAt":"2026-12-31T12:00:00Z"}"#)
         } else {
@@ -69,7 +74,12 @@ fn start_stand_in_services() -> (String, mpsc::Receiver<Received>, thread::JoinH
         );
         stream.write_all(response.as_bytes()).unwrap();
         let done = request_line.contains("/finalize");
-        tx.send(Received { request_line, body }).unwrap();
+        tx.send(Received {
+            request_line,
+            authorization,
+            body,
+        })
+        .unwrap();
         if done {
             break;
         }
@@ -237,6 +247,16 @@ fn direct_mcr_finalize_stores_each_file_object_once_and_names_it() {
     assert!(puts.contains_key(&format!("traces/{TENANT}/{RECORDING}/direct/segment_0000_replica_store-a.ct")));
 
     let finalize = requests.iter().find(|r| r.request_line.contains("/finalize")).expect("a finalize");
+    // The finalize presents the lease's bearer, the token that checked it
+    // out; the storage node never sees it.
+    assert_eq!(finalize.authorization.as_deref(), Some("Bearer test-token"));
+    assert!(
+        requests
+            .iter()
+            .filter(|r| r.request_line.starts_with("PUT /objects/"))
+            .all(|r| r.authorization.is_none()),
+        "the lease's bearer was sent to a storage node"
+    );
     let body: serde_json::Value = serde_json::from_slice(&finalize.body).unwrap();
     let file_objects = body["recordingManifest"]["fileObjects"].as_array().expect("fileObjects");
     assert_eq!(file_objects.len(), 2);

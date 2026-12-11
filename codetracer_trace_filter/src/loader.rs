@@ -329,6 +329,17 @@ pub fn normalize_file_selector(path: &Path, project_root: &Path, pattern: &str, 
     };
 
     let normalized = normalize_components(&path, pattern, location)?;
+    // An empty project root (an inline filter has one, and so does a filter
+    // named by a bare file name) is a prefix of every path, so stripping it
+    // leaves an absolute selector rooted. Keep the root: the classifier gives
+    // a file outside every project only its absolute path, in this same form.
+    if project_root.as_os_str().is_empty() && path.has_root() && !normalized.as_os_str().is_empty() {
+        let root: PathBuf = path
+            .components()
+            .take_while(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
+            .collect();
+        return Ok(crate::engine::normalise_to_posix(&root.join(&normalized)).unwrap_or_default());
+    }
     Ok(pathbuf_to_posix(&normalized))
 }
 
@@ -356,6 +367,11 @@ pub fn normalize_glob_pattern(pattern: &str, project_root: &Path) -> FilterResul
     }
 
     let trimmed = replaced.trim_start_matches('/');
+    // An empty project root cannot make an absolute pattern relative: keep it
+    // absolute, as for `normalize_file_selector`.
+    if project_root.as_os_str().is_empty() && trimmed.len() < replaced.len() && !trimmed.is_empty() {
+        return Ok(format!("/{trimmed}"));
+    }
     let root = pathbuf_to_posix(project_root);
     if root.is_empty() {
         return Ok(trimmed.to_string());

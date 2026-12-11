@@ -11,7 +11,7 @@ use std::{
 use codetracer_ctfs::trace_storage::LogicalCtfsBlockReader;
 use codetracer_ctfs::trace_storage::{
     CodetracerCiSenderBackend, CodetracerCiSenderConfig, DataState, DirectStorageSenderBackend, DirectStorageTransport, EnterpriseLeaseChecker,
-    EnterpriseLeaseGrant, FinalizeState, HttpDirectStorageTransport, HttpEnterpriseLeaseChecker, LifecycleState, ManagedFinalizeRequest,
+    EnterpriseLeaseGrant, FinalizeState, HttpDirectStorageTransport, HttpEnterpriseLeaseChecker, LeaseBearer, LifecycleState, ManagedFinalizeRequest,
     ManagedTraceSender, ManagedUploadKind, ManagedUploadObject, ManagedUploadReceipt, MaterializedLanguage, PlacedObject, Placement, ReplayStart,
     ReplicationState, RetryState, SenderError, SenderHealth, ServiceIdentity, SharedSenderBackend, StorageMode, StorageServer, TraceSource,
     TraceStorageConfig, TraceStorageManifest, UploadState, TRACE_STORAGE_SCHEMA,
@@ -650,6 +650,100 @@ fn test_http_direct_storage_transport_uploads_bytes_and_reports_metadata() {
     lease_server.join().unwrap();
     storage_server.join().unwrap();
     control_plane.join().unwrap();
+}
+
+/// The direct-storage finalize authenticates as the token that checked the
+/// lease out: it presents the bearer the grant carries, beside the lease ID.
+/// A lease ID names a lease but is not a credential, so the storage authority
+/// refuses a finalize without that token.
+#[test]
+fn test_http_direct_storage_finalize_presents_the_bearer_the_lease_was_checked_out_with() {
+    let (control_base_url, control_rx, control_plane) =
+        start_fake_direct_finalize_control_plane("http://store-a.invalid".to_string(), "bearer-of-the-checkout");
+    let mut transport = HttpDirectStorageTransport::new(control_base_url, "tenant-direct-http", Some("org-direct-http".to_string()));
+    let receipt = ManagedUploadReceipt {
+        object_key: "traces/tenant-direct-http/recording-http/slice_0000.ct".to_string(),
+        storage_pool_id: "ctfs-hot".to_string(),
+        storage_server_id: "store-a".to_string(),
+        storage_endpoint_uri: "http://store-a.invalid".to_string(),
+    };
+
+    transport
+        .report_direct_finalize(
+            &ManagedFinalizeRequest {
+                total_slices: 1,
+                total_events: 7,
+                manifest: direct_http_sharded_manifest(&receipt),
+                idempotency_key: "finalize-bearer".to_string(),
+            },
+            &EnterpriseLeaseGrant {
+                lease_id: "lease-m38".to_string(),
+                expires_at: "2026-05-07T12:00:00Z".to_string(),
+                bearer: LeaseBearer::new("bearer-of-the-checkout"),
+            },
+        )
+        .unwrap();
+
+    control_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    control_plane.join().unwrap();
+}
+
+/// A grant without a bearer cannot finalize, so the transport refuses it
+/// before sending anything rather than drawing a 401.
+#[test]
+fn test_http_direct_storage_finalize_refuses_a_grant_without_a_bearer() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut transport = HttpDirectStorageTransport::new(
+        format!("http://{}", listener.local_addr().unwrap()),
+        "tenant-direct-http",
+        Some("org-direct-http".to_string()),
+    );
+    let receipt = ManagedUploadReceipt {
+        object_key: "traces/tenant-direct-http/recording-http/slice_0000.ct".to_string(),
+        storage_pool_id: "ctfs-hot".to_string(),
+        storage_server_id: "store-a".to_string(),
+        storage_endpoint_uri: "http://store-a.invalid".to_string(),
+    };
+
+    let error = transport
+        .report_direct_finalize(
+            &ManagedFinalizeRequest {
+                total_slices: 1,
+                total_events: 7,
+                manifest: direct_http_sharded_manifest(&receipt),
+                idempotency_key: "finalize-no-bearer".to_string(),
+            },
+            &EnterpriseLeaseGrant {
+                lease_id: "lease-m38".to_string(),
+                expires_at: "2026-05-07T12:00:00Z".to_string(),
+                bearer: LeaseBearer::new(""),
+            },
+        )
+        .unwrap_err();
+
+    assert!(!error.retryable, "{}", error.message);
+    assert!(error.message.contains("bearer"), "{}", error.message);
+    assert!(listener.accept().is_err(), "nothing was sent to the control plane");
+}
+
+/// The checkout keeps the bearer it presented for the finalize, and a grant's
+/// `Debug` form, which errors and logs may print, never shows it.
+#[test]
+fn test_enterprise_lease_checkout_keeps_its_bearer_out_of_debug_output() {
+    let (lease_url, server) = start_fake_lease_server(200);
+    std::env::set_var("CODETRACER_ENTERPRISE_LEASE_TOKEN", "test-token");
+    let mut config = TraceStorageConfig::from_json(&fixture("storage_config.full.json")).unwrap();
+    let mut lease = config.enterprise_lease.take().unwrap();
+    lease.endpoint_url = lease_url;
+
+    let grant = HttpEnterpriseLeaseChecker::new().checkout(&lease).unwrap();
+    server.join().unwrap();
+
+    assert_eq!(grant.bearer.expose(), "test-token");
+    let debug = format!("{grant:?}");
+    assert!(debug.contains("lease-m38"), "{debug}");
+    assert!(!debug.contains("test-token"), "the bearer leaked into {debug}");
 }
 
 /// Lease protocol v2 (the security model's §5.4): every checkout carries the

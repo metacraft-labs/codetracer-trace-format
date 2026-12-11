@@ -270,10 +270,10 @@ impl Classifier {
         // A caller-supplied module hint (e.g. Python `__module__` looked up
         // in `sys.modules`) is the recorder's `pkg` identity (spec § 10) and
         // wins over filename-based derivation.  Recorders name packages their
-        // own way (a Ruby gem name may hold `-`), so any non-empty hint is
-        // kept; an empty one names nothing.
+        // own way (a Ruby gem name may hold `-`), so a hint is kept as given;
+        // an empty or whitespace-only one names nothing and is ignored.
         if let Some(hint) = query.module_hint {
-            if !hint.is_empty() {
+            if !hint.trim().is_empty() {
                 context.module_name = Some(hint.to_string());
                 if let Some(qualname) = query.qualname {
                     context.refresh_object_name(qualname);

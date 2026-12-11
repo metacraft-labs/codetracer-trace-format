@@ -181,6 +181,7 @@ fn no_key_is_minus_one() {
 #[test]
 fn every_event_log_kind_ordinal_and_name() {
     for (ordinal, kind) in EventLogKind::ALL.iter().enumerate() {
+        assert_eq!(*kind as u8 as usize, ordinal, "ALL[{ordinal}] is {kind:?}");
         assert_eq!(EventLogKind::from_ordinal(ordinal as u8), Some(*kind));
         assert_eq!(kind.name(), format!("{kind:?}"));
     }

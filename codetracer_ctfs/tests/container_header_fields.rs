@@ -64,7 +64,11 @@ fn a_block_size_outside_the_closed_set_is_refused() {
 }
 
 /// The 8-byte header round-trips: magic, version, encryption (byte 6) and
-/// max shards (byte 7) read back as they were written.
+/// max shards (byte 7) read back as they were written. Only an unencrypted
+/// header is read back: `ctfs-container.md` §1 says a reader without an
+/// encryption scheme's envelope refuses that scheme's byte 6, and this crate
+/// implements none, so a header that declares AES-256-GCM is written but
+/// not read back here.
 #[test]
 fn a_header_round_trips_its_encryption_and_shard_bytes() {
     for encryption in [EncryptionMethod::None, EncryptionMethod::Aes256Gcm] {
@@ -82,6 +86,9 @@ fn a_header_round_trips_its_encryption_and_shard_bytes() {
             assert_eq!(buf[6], encryption as u8);
             assert_eq!(buf[7], max_shards);
 
+            if encryption != EncryptionMethod::None {
+                continue;
+            }
             let back = Header::read_from(&mut &buf[..]).unwrap();
             assert_eq!(back.id, MAGIC);
             assert_eq!(back.version, VERSION);

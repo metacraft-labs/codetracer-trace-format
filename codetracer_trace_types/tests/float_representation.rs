@@ -33,6 +33,13 @@
 //! 5. The two formats disagree ON PURPOSE, and the CBOR form is not a string —
 //!    asserted directly on the bytes, so this cannot pass if both formats
 //!    silently converged back on text.
+//! 6. CBOR keeps every bit of the `f64`. 2.5 and the non-finites are exact in
+//!    single precision, so they would survive a narrower encoding too; 0.1 and
+//!    the extremes of the range would not.
+//! 7. A whole number that a producer encoded as a CBOR integer, positive or
+//!    negative, reads as that float.
+//! 8. Text that names no number is refused, in both formats, rather than read
+//!    as zero.
 
 use codetracer_trace_types::{TypeId, ValueRecord};
 
@@ -144,5 +151,56 @@ fn json_accepts_the_spellings_the_fixtures_use() {
         let json = format!(r#"{{"kind":"Float","f":"{text}","type_id":3}}"#);
         let decoded: ValueRecord = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{text:?} must parse: {e}"));
         assert!(check(f_of(&decoded)), "{text:?} decoded wrongly: {decoded:?}");
+    }
+}
+
+/// A `Float` record whose `f` is the given CBOR item, built field by field the
+/// way a producer other than this crate might write it.
+fn cbor_float_with(f: ciborium::value::Value) -> Vec<u8> {
+    use ciborium::value::Value;
+    let record = Value::Map(vec![
+        (Value::Text("kind".into()), Value::Text("Float".into())),
+        (Value::Text("f".into()), f),
+        (Value::Text("type_id".into()), Value::Integer(3.into())),
+    ]);
+    let mut out = Vec::new();
+    ciborium::into_writer(&record, &mut out).expect("CBOR encode");
+    out
+}
+
+#[test]
+fn cbor_keeps_every_bit_of_the_f64() {
+    // 0.1 has no exact single-precision form; the others are extremes that a
+    // narrower float turns into an infinity or a zero. Compared by bit
+    // pattern, so a rounding in the last place counts.
+    for f in [0.1, -1.0e300, f64::MAX, f64::MIN_POSITIVE, f64::from_bits(1)] {
+        let back = f_of(&cbor_round_trip(&float(f)));
+        assert_eq!(back.to_bits(), f.to_bits(), "{f:e} came back from CBOR as {back:e}");
+    }
+}
+
+#[test]
+fn a_whole_number_encoded_as_a_cbor_integer_reads_as_that_float() {
+    // Major type 0 (unsigned) and major type 1 (negative) are both a
+    // legitimate encoding of a whole-numbered float.
+    for (n, expected) in [(7i64, 7.0), (-2, -2.0)] {
+        let bytes = cbor_float_with(ciborium::value::Value::Integer(n.into()));
+        let decoded: ValueRecord = ciborium::from_reader(&bytes[..]).unwrap_or_else(|e| panic!("CBOR integer {n} must read: {e}"));
+        assert_eq!(decoded, float(expected), "CBOR integer {n}");
+    }
+}
+
+#[test]
+fn text_that_names_no_number_is_refused() {
+    // Reading it as 0.0 would turn a corrupt value into a plausible one.
+    for text in ["2.5x", "", "one"] {
+        let json = format!(r#"{{"kind":"Float","f":"{text}","type_id":3}}"#);
+        assert!(serde_json::from_str::<ValueRecord>(&json).is_err(), "JSON {text:?} must be refused");
+
+        let bytes = cbor_float_with(ciborium::value::Value::Text(text.into()));
+        assert!(
+            ciborium::from_reader::<ValueRecord, _>(&bytes[..]).is_err(),
+            "CBOR text {text:?} must be refused"
+        );
     }
 }

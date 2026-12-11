@@ -4171,27 +4171,26 @@ impl NimTraceReaderHandle {
     /// Replace the owned image only after the complete candidate parses.
     /// A rejected candidate leaves this handle's previous image intact.
     ///
-    /// Once the image is replaced its `meta.dat` program and workdir are read
-    /// again. When either is not UTF-8 this returns `Err` naming it, although
-    /// the image HAS been replaced: the handle reads the new image, while
-    /// [`program`](Self::program) and [`workdir`](Self::workdir) keep the
-    /// values read before.
+    /// The candidate is opened as [`from_bytes`](Self::from_bytes) opens an
+    /// image, which also checks that its `meta.dat` program and workdir are
+    /// UTF-8, and replaces this handle's image only when that succeeds. A
+    /// candidate refused for either reason leaves the handle's image,
+    /// [`program`](Self::program) and [`workdir`](Self::workdir) as they were.
     pub fn refresh_from_bytes(&mut self, data: &[u8]) -> Result<(), Box<dyn Error>> {
-        let result = unsafe { ct_reader_refresh_bytes(self.handle, data.as_ptr().cast(), data.len()) };
-        if result != 0 {
-            Err(last_error().into())
-        } else {
-            self.reload_metadata()
-        }
+        let mut candidate = Self::from_bytes(data)?;
+        std::mem::swap(self, &mut candidate);
+        Ok(())
     }
 
     /// Refresh this handle from a growing `.ct` file, preserving the opaque
     /// handle identity while making newly-committed CTFS FileEntry sizes visible.
     ///
     /// After a successful refresh the `meta.dat` program and workdir are read
-    /// again. When either is not UTF-8 this returns `Err` naming it; the
-    /// handle reads the refreshed file, while [`program`](Self::program) and
-    /// [`workdir`](Self::workdir) keep the values read before.
+    /// again. When either is not UTF-8 this returns `Err` naming it. The
+    /// refresh cannot be undone at that point: the handle reads the refreshed
+    /// file, and only [`program`](Self::program) and
+    /// [`workdir`](Self::workdir) keep the values read before, so drop the
+    /// handle after an `Err`, as after any other failed refresh.
     pub fn refresh(&mut self, path: &str) -> Result<(), Box<dyn Error>> {
         let c_path = CString::new(path)?;
         let rc = unsafe { ct_reader_refresh(self.handle, c_path.as_ptr()) };

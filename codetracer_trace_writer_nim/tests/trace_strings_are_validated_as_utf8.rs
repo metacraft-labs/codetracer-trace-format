@@ -163,8 +163,7 @@ fn every_standard_sequence_that_is_not_utf8_is_refused_in_a_meta_dat() {
 #[test]
 fn an_empty_program_workdir_and_argument_read_back_empty() {
     let _guard = nim_lock();
-    let reader =
-        MetaDatReader::parse(&meta_dat(b"", &[b"".as_slice()], b"", b"recorder")).expect("a meta.dat with empty strings parses");
+    let reader = MetaDatReader::parse(&meta_dat(b"", &[b"".as_slice()], b"", b"recorder")).expect("a meta.dat with empty strings parses");
     assert_eq!(reader.program(), "");
     assert_eq!(reader.workdir(), "");
     assert_eq!(reader.args_count(), 1);
@@ -414,6 +413,11 @@ fn a_refresh_to_a_program_that_is_not_utf8_is_an_error_and_keeps_the_values_read
     assert!(err.contains("meta.dat: program") && err.contains("not UTF-8"), "{err}");
     assert_eq!(reader.program(), MULTI_BYTE.program, "the program read before is kept");
     assert_eq!(reader.workdir(), MULTI_BYTE.workdir, "the workdir read before is kept");
+    let path = reader.path(first.path).expect("the first image's path still reads");
+    assert_eq!(
+        path, MULTI_BYTE.path,
+        "the handle still reads the image it had before the refused refresh"
+    );
 
     reader.refresh_from_bytes(&second.image).expect("a refresh to a trace in UTF-8");
     assert_eq!(reader.program(), ASCII.program);

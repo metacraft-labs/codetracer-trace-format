@@ -125,12 +125,12 @@ impl ValuePolicy {
 /// can cost rules. A file outside every project (outside the project root
 /// of every filter in the chain; an inline filter, or one named by a bare
 /// file name, has none) gets no module from its path, nor does a file
-/// whose path does not form a dotted module name. Without a valid hint
-/// such a file matches no `pkg:` rule, so no redaction keyed on one (such
-/// as `value_patterns` under `pkg:glob:*`) reaches it, and its `obj:` name
-/// is the bare `qualname` with no module prefix. Pass a hint for such
-/// files wherever `pkg:` rules, or `obj:` rules on module-qualified names,
-/// must reach them.
+/// whose path does not form a dotted module name. Without a hint (an empty
+/// or whitespace-only one counts as none) such a file matches no `pkg:`
+/// rule, so no redaction keyed on one (such as `value_patterns` under
+/// `pkg:glob:*`) reaches it, and its `obj:` name is the bare `qualname`
+/// with no module prefix. Pass a hint for such files wherever `pkg:`
+/// rules, or `obj:` rules on module-qualified names, must reach them.
 #[derive(Debug, Clone, Default)]
 pub struct ScopeQuery<'a> {
     pub filename: &'a str,
@@ -268,10 +268,12 @@ impl Classifier {
         }
 
         // A caller-supplied module hint (e.g. Python `__module__` looked up
-        // in `sys.modules`) wins over filename-based derivation whenever it
-        // looks like a real dotted identifier.
+        // in `sys.modules`) is the recorder's `pkg` identity (spec § 10) and
+        // wins over filename-based derivation.  Recorders name packages their
+        // own way (a Ruby gem name may hold `-`), so a hint is kept as given;
+        // an empty or whitespace-only one names nothing and is ignored.
         if let Some(hint) = query.module_hint {
-            if is_valid_module_name(hint) {
+            if !hint.trim().is_empty() {
                 context.module_name = Some(hint.to_string());
                 if let Some(qualname) = query.qualname {
                     context.refresh_object_name(qualname);

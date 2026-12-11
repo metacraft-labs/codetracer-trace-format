@@ -162,10 +162,12 @@ impl SpanStreamReader {
                 .read_file(SPANS_DATA_FILE_NAME)
                 .map_err(|e| format!("failed to read {SPANS_DATA_FILE_NAME}: {e:?}"))?;
             // An index entry read before its chunk's root entry was published
-            // is read again once the root directory is.
+            // is read again once the root directory is. Its chunk starts at
+            // or past the end of the `spans.dat` read: the writer seals no
+            // empty chunk.
             let n = idx.len().saturating_sub(SPANS_INDEX_HEADER_SIZE) / SPANS_INDEX_ENTRY_SIZE;
             let last = (n > 0).then(|| u64_at(&idx[SPANS_INDEX_HEADER_SIZE..], (n - 1) * SPANS_INDEX_ENTRY_SIZE));
-            if retried || last.is_none_or(|o| o as usize <= data.len()) {
+            if retried || last.is_none_or(|o| (o as usize) < data.len()) {
                 break (data, idx);
             }
             reader.refresh().map_err(|e| e.to_string())?;

@@ -458,6 +458,70 @@ fn a_span_index_naming_chunks_its_data_member_was_read_without_is_read_again() {
     assert_eq!(spans.read_all_span_records().unwrap(), whole.read_all_span_records().unwrap());
 }
 
+/// The writer publishes a chunk's `<stem>.dat` root entry before its
+/// `<stem>.idx` one, so a pass over the root directory can read the data
+/// member as it was before the last chunk together with the index that names
+/// that chunk. The index's last entry then starts exactly where the data
+/// member read ends: it names a chunk none of whose bytes were read, not an
+/// empty one, since a chunk of a growing container is a zstd frame. The index
+/// is read again once the root directory is, and the refresh answers what a
+/// fresh open of the container as published answers.
+fn reads_its_index_again_when_its_last_chunk_starts_where_its_data_member_ends<S: Chunked>(early: &[u8], late: &[u8]) {
+    let (idx, dat) = (format!("{}.idx", S::STEM), format!("{}.dat", S::STEM));
+    let last = *chunk_offsets(&member(late, &idx)).last().unwrap();
+    // `<stem>.dat` as it was one chunk ago.
+    let torn = with_size(late, &dat, last);
+    assert_eq!(member(&torn, &dat).len() as u64, last, "{dat} is read up to where its last chunk starts");
+    let (_dir, mut reader) = read_while_published(&torn, late);
+    let mut stream = open::<S>(early);
+    stream.refresh(&mut reader).unwrap_or_else(|e| panic!("{idx}: {e}"));
+    let mut whole = open::<S>(late);
+    assert_eq!(stream.count(), whole.count(), "{idx}");
+    assert_eq!(stream.read_all().unwrap(), whole.read_all().unwrap(), "{idx}");
+}
+
+#[test]
+fn an_index_whose_last_chunk_starts_where_its_data_member_was_read_to_end_is_read_again() {
+    let (early, late) = early_and_late();
+    reads_its_index_again_when_its_last_chunk_starts_where_its_data_member_ends::<StepStreamReader>(&early, &late);
+    reads_its_index_again_when_its_last_chunk_starts_where_its_data_member_ends::<ValueStreamReader>(&early, &late);
+    reads_its_index_again_when_its_last_chunk_starts_where_its_data_member_ends::<CallStreamReader>(&early, &late);
+    reads_its_index_again_when_its_last_chunk_starts_where_its_data_member_ends::<IoEventStreamReader>(&early, &late);
+}
+
+/// Every record of `spans`, read one at a time, each through the chunk that
+/// holds it, which the reader keeps.
+fn spans_one_by_one(spans: &mut SpanStreamReader) -> Vec<SpanRecord> {
+    (0..spans.count())
+        .map(|i| spans.read_span(i).unwrap_or_else(|e| panic!("span record {i}: {e}")))
+        .collect()
+}
+
+/// The same pass for the span stream: `spans.idx` names a last chunk that
+/// starts where the `spans.dat` read ends. It is read again, so no record of
+/// that chunk is lost, and none is lost once the root directory is read again
+/// either.
+#[test]
+fn a_span_index_whose_last_chunk_starts_where_spans_dat_was_read_to_end_is_read_again() {
+    let (early, late) = early_and_late();
+    let published = span_chunk_offsets(&member(&late, "spans.idx"));
+    assert_eq!(published.len(), 3);
+    // `spans.dat` as it was one chunk ago.
+    let torn = with_size(&late, "spans.dat", published[2]);
+    let (_dir, mut reader) = read_while_published(&torn, &late);
+    let mut spans = SpanStreamReader::open(&mut CtfsReader::from_bytes(early).unwrap()).unwrap().unwrap();
+    spans.refresh(&mut reader).unwrap();
+    let mut whole = SpanStreamReader::open(&mut CtfsReader::from_bytes(late).unwrap()).unwrap().unwrap();
+    assert_eq!((spans.chunk_count(), spans.count()), (3, 6));
+    assert_eq!(spans.read_all_span_records().unwrap(), whole.read_all_span_records().unwrap());
+    let read = spans_one_by_one(&mut whole);
+    assert_eq!(spans_one_by_one(&mut spans), read);
+
+    reader.refresh().unwrap();
+    spans.refresh(&mut reader).unwrap();
+    assert_eq!(spans_one_by_one(&mut spans), read);
+}
+
 /// A refresh of `S` answers the root directory as its reader last read it:
 /// what the writer published since is read once the reader reads the root
 /// directory again.

@@ -121,6 +121,28 @@ fn a_scope_is_identified_by_module_object_and_paths() {
     }
 }
 
+/// A Windows path keeps its drive, and every `\` becomes one `/`: `C:\x` is
+/// `C:/x`, never `C://x`. Only Windows reads `C:` as a drive; elsewhere
+/// `C:\x` is a single file name.
+#[cfg(windows)]
+#[test]
+fn a_windows_absolute_path_has_one_slash_after_the_drive() {
+    use codetracer_trace_filter::engine::normalise_to_posix;
+    use std::path::Path;
+
+    let classifier = Project::new().classifier(TRACE_ALL);
+    let cases = [
+        (r"C:\x", "C:/x"),
+        (r"C:\Users\dev\app\foo.py", "C:/Users/dev/app/foo.py"),
+        (r"C:\", "C:/"),
+    ];
+    for (filename, posix) in cases {
+        assert_eq!(normalise_to_posix(Path::new(filename)).as_deref(), Some(posix), "{filename}");
+        let resolution = classifier.classify(&ScopeQuery::new(filename));
+        assert_eq!(resolution.absolute_path(), Some(posix), "{filename}");
+    }
+}
+
 #[test]
 fn a_valid_module_hint_names_the_module_and_the_object() {
     let project = Project::new();

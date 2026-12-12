@@ -224,6 +224,32 @@ fn resolutions_encode_decisions_as_documented() {
     }
 }
 
+/// A scope whose package is unknown (a file outside the project, no hint)
+/// gets every `pkg:` rule's value settings, the strictest winning, through
+/// both value getters of the C ABI; its execution is not decided by them.
+#[test]
+fn an_unknown_package_gets_the_strictest_pkg_value_settings_through_the_c_abi() {
+    let (_project, classifier) = policy_classifier();
+
+    let (rc, outside) = classify(classifier, "/srv/elsewhere/tool.py", Some("main"), None);
+    assert_eq!(rc, 0);
+    assert_eq!(unsafe { ctf_resolution_exec(outside) }, TRACE, "no pkg: rule decides execution");
+    assert_eq!(
+        unsafe { ctf_resolution_default_value_action(outside) },
+        DROP,
+        "pkg:app.hidden's value_default is the strictest"
+    );
+    let name = c_string("a");
+    for kind in [LOCAL, GLOBAL, ARG, RETURN, ATTR] {
+        assert_eq!(unsafe { ctf_resolution_decide_value(outside, kind, name.as_ptr()) }, DROP, "kind {kind}");
+    }
+
+    unsafe {
+        ctf_resolution_free(outside);
+        ctf_classifier_free(classifier);
+    }
+}
+
 #[test]
 fn decide_value_refuses_bad_arguments_with_minus_one() {
     let (project, classifier) = policy_classifier();

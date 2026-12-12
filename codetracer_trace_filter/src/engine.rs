@@ -81,30 +81,81 @@ impl ValueKind {
 pub struct ValuePolicy {
     default_action: ValueAction,
     patterns: Arc<[CompiledValuePattern]>,
+    /// The value settings of `pkg:` rules that could not be tested against
+    /// the scope because its package is unknown (spec § 4 "Evaluation
+    /// order"). Each one can only make a decision stricter.
+    unresolved_floors: Arc<[UnresolvedPackageFloor]>,
+}
+
+/// The value settings of one `pkg:` rule whose selector could not be
+/// evaluated: its `value_default` (when it states one) and its patterns.
+#[derive(Debug, Clone)]
+struct UnresolvedPackageFloor {
+    value_default: Option<ValueAction>,
+    patterns: Arc<[CompiledValuePattern]>,
+}
+
+impl UnresolvedPackageFloor {
+    /// What this rule would decide for the value, or `None` when it states
+    /// nothing that applies (no matching pattern and no `value_default`).
+    fn decide(&self, selector_kind: SelectorKind, name: &str) -> Option<ValueAction> {
+        first_matching_action(&self.patterns, selector_kind, name).or(self.value_default)
+    }
+}
+
+fn first_matching_action(patterns: &[CompiledValuePattern], selector_kind: SelectorKind, name: &str) -> Option<ValueAction> {
+    patterns
+        .iter()
+        .find(|pattern| pattern.selector.kind() == selector_kind && pattern.selector.matches(name))
+        .map(|pattern| pattern.action)
 }
 
 impl ValuePolicy {
-    fn new(default_action: ValueAction, patterns: Arc<[CompiledValuePattern]>) -> Self {
-        ValuePolicy { default_action, patterns }
+    fn new(default_action: ValueAction, patterns: Arc<[CompiledValuePattern]>, unresolved_floors: Arc<[UnresolvedPackageFloor]>) -> Self {
+        ValuePolicy {
+            default_action,
+            patterns,
+            unresolved_floors,
+        }
     }
 
-    /// Default action applied when no selector matches.
+    /// Action applied to a value no pattern matches: the composed value
+    /// default, made stricter by the `value_default` of every `pkg:` rule
+    /// that could not be evaluated for this scope.
     pub fn default_action(&self) -> ValueAction {
-        self.default_action
+        self.unresolved_floors
+            .iter()
+            .filter_map(|floor| floor.value_default)
+            .fold(self.default_action, ValueAction::stricter)
     }
 
     /// Evaluate the policy for a value of `kind` with identifier `name`.
+    ///
+    /// The scope's own patterns and value default decide first. When the
+    /// scope's package is unknown, every `pkg:` rule that could not be
+    /// tested against it still applies its value settings, and the
+    /// strictest of all these decisions wins (`Allow` < `Redact` < `Drop`):
+    /// a scope whose package cannot be determined is redacted as if each
+    /// such rule might match it.
     pub fn decide(&self, kind: ValueKind, name: &str) -> ValueAction {
         let selector_kind = kind.selector_kind();
-        for pattern in self.patterns.iter() {
-            if pattern.selector.kind() == selector_kind && pattern.selector.matches(name) {
-                return pattern.action;
+        let mut action = first_matching_action(&self.patterns, selector_kind, name).unwrap_or(self.default_action);
+        for floor in self.unresolved_floors.iter() {
+            if action == ValueAction::Drop {
+                break; // nothing is stricter
+            }
+            if let Some(floor_action) = floor.decide(selector_kind, name) {
+                action = action.stricter(floor_action);
             }
         }
-        self.default_action
+        action
     }
 
-    /// Expose rule metadata for debugging or telemetry.
+    /// The scope's own value patterns, for debugging or telemetry. They do
+    /// not include the settings of `pkg:` rules that could not be evaluated
+    /// for a scope whose package is unknown, so a decision rebuilt from these
+    /// and [`ValuePolicy::default_action`] can differ from
+    /// [`ValuePolicy::decide`]; use `decide` to decide a value.
     pub fn patterns(&self) -> &[CompiledValuePattern] {
         &self.patterns
     }
@@ -126,11 +177,14 @@ impl ValuePolicy {
 /// of every filter in the chain; an inline filter, or one named by a bare
 /// file name, has none) gets no module from its path, nor does a file
 /// whose path does not form a dotted module name. Without a hint (an empty
-/// or whitespace-only one counts as none) such a file matches no `pkg:`
-/// rule, so no redaction keyed on one (such as `value_patterns` under
-/// `pkg:glob:*`) reaches it, and its `obj:` name is the bare `qualname`
-/// with no module prefix. Pass a hint for such files wherever `pkg:`
-/// rules, or `obj:` rules on module-qualified names, must reach them.
+/// or whitespace-only one counts as none) such a file's package is unknown
+/// ([`ScopeResolution::module_unresolved`]): no `pkg:` rule decides its
+/// execution, and every `pkg:` rule's value settings apply to it, the
+/// strictest winning, so its values may be redacted more than the rules
+/// written for its real package would. Its `obj:` name is the bare
+/// `qualname` with no module prefix. Pass a hint for such files wherever
+/// `pkg:` rules, or `obj:` rules on module-qualified names, must reach
+/// them as written.
 #[derive(Debug, Clone, Default)]
 pub struct ScopeQuery<'a> {
     pub filename: &'a str,
@@ -170,9 +224,18 @@ pub struct ScopeResolution {
     matched_rule_index: Option<usize>,
     matched_rule_source: Option<usize>,
     matched_rule_reason: Option<String>,
+    module_unresolved: bool,
 }
 
 impl ScopeResolution {
+    /// True when the scope's package could not be determined: no usable
+    /// module hint and none derived from its path. Its `pkg:` rules then
+    /// decide nothing about execution, and their value settings apply to
+    /// it, strictest first (see [`ValuePolicy::decide`]).
+    pub fn module_unresolved(&self) -> bool {
+        self.module_unresolved
+    }
+
     /// Execution decision (trace vs skip).
     pub fn exec(&self) -> ExecDecision {
         self.exec
@@ -285,6 +348,13 @@ impl Classifier {
         let mut matched_rule_source = context.source_id;
         let mut matched_rule_reason = None;
 
+        // Fail closed when the package is unknown: a `pkg:` rule cannot be
+        // tested against such a scope, so it changes nothing about
+        // execution, but its value settings still apply, and only ever make
+        // a value's action stricter (spec § 4 "Evaluation order").
+        let module_unresolved = context.module_name.is_none();
+        let mut unresolved_floors: Vec<UnresolvedPackageFloor> = Vec::new();
+
         for rule in self.rules.iter() {
             if rule.matches(&context) {
                 if let Some(rule_exec) = rule.exec {
@@ -297,13 +367,21 @@ impl Classifier {
                 matched_rule_index = Some(rule.index);
                 matched_rule_source = Some(rule.source_id);
                 matched_rule_reason = rule.reason.clone();
+            } else if module_unresolved
+                && rule.selector.kind() == SelectorKind::Package
+                && (rule.value_default.is_some() || !rule.value_patterns.is_empty())
+            {
+                unresolved_floors.push(UnresolvedPackageFloor {
+                    value_default: rule.value_default,
+                    patterns: rule.value_patterns.clone(),
+                });
             }
         }
 
         // The value default decides only the values no pattern matches, also
         // when it is `drop` and a later filter stated it (spec § 4
         // "Evaluation order"): it never discards an earlier filter's patterns.
-        let value_policy = Arc::new(ValuePolicy::new(value_default, patterns));
+        let value_policy = Arc::new(ValuePolicy::new(value_default, patterns, unresolved_floors.into()));
 
         ScopeResolution {
             exec,
@@ -315,6 +393,7 @@ impl Classifier {
             matched_rule_index,
             matched_rule_source,
             matched_rule_reason,
+            module_unresolved,
         }
     }
 

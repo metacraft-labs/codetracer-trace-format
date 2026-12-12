@@ -489,7 +489,6 @@ extern "C" {
     // ----- Trace reader (NewTraceReader) -----
 
     fn ct_reader_open_bytes(data: *const std::ffi::c_void, length: usize) -> *mut std::ffi::c_void;
-    fn ct_reader_refresh_bytes(h: *mut std::ffi::c_void, data: *const std::ffi::c_void, length: usize) -> i32;
     fn ct_reader_open(path: *const std::os::raw::c_char) -> *mut std::ffi::c_void;
     fn ct_reader_refresh(h: *mut std::ffi::c_void, path: *const std::os::raw::c_char) -> i32;
     fn ct_reader_close(h: *mut std::ffi::c_void);

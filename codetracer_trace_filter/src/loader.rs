@@ -298,15 +298,12 @@ pub fn parse_rules(raw_rules: &[RawScopeRule], path: &Path, project_root: &Path,
 pub fn normalize_scope_selector(selector: Selector, project_root: &Path, location: &str) -> FilterResult<Selector> {
     match selector.kind() {
         SelectorKind::File => {
+            // Everything after the second colon is the pattern (spec § 4), so a
+            // leading `glob:` here is part of the path, not a match type.
             let pattern = selector.pattern();
-            if let Some(glob_pattern) = pattern.strip_prefix("glob:") {
-                let normalized = normalize_glob_pattern(glob_pattern, project_root)?;
-                rebuild_selector(selector.kind(), selector.match_type(), &normalized)
-            } else {
-                let path = Path::new(pattern);
-                let normalized = normalize_file_selector(path, project_root, pattern, location)?;
-                rebuild_selector(selector.kind(), selector.match_type(), &normalized)
-            }
+            let path = Path::new(pattern);
+            let normalized = normalize_file_selector(path, project_root, pattern, location)?;
+            rebuild_selector(selector.kind(), selector.match_type(), &normalized)
         }
         _ => Ok(selector),
     }
@@ -471,6 +468,10 @@ const VALUE_SELECTOR_KINDS: [SelectorKind; 5] = [
 
 fn rebuild_selector(kind: SelectorKind, match_type: MatchType, pattern: &str) -> FilterResult<Selector> {
     let raw = match match_type {
+        // The default match type may be left out only while the pattern
+        // holds no colon: rebuilt as `file:glob:x.py`, the pattern
+        // `glob:x.py` would parse as match type `glob` and pattern `x.py`.
+        MatchType::Glob if pattern.contains(':') => format!("{}:glob:{}", kind.token(), pattern),
         MatchType::Glob => format!("{}:{}", kind.token(), pattern),
         MatchType::Regex => format!("{}:regex:{}", kind.token(), pattern),
         MatchType::Literal => format!("{}:literal:{}", kind.token(), pattern),

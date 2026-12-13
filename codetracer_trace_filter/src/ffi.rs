@@ -123,10 +123,10 @@ pub unsafe extern "C" fn ctf_classifier_free(classifier: *mut Classifier) {
 ///
 /// `qualname` and `module_hint` may be NULL. A NULL (or empty or
 /// whitespace-only) `module_hint` leaves the scope's package unknown,
-/// unless one is derived from its path: no `pkg:` rule decides its
-/// execution, every `pkg:` rule's value settings apply to it with the
-/// strictest winning, and `obj:` rules see its bare `qualname`; see
-/// [`ScopeQuery`].
+/// unless one is derived from its path, and `obj:` rules see its bare
+/// `qualname`. No `pkg:` rule, nor any `obj:` rule that does not match the
+/// bare `qualname`, decides its execution, and the value settings of all
+/// those rules apply to it with the strictest winning; see [`ScopeQuery`].
 ///
 /// # Safety
 ///

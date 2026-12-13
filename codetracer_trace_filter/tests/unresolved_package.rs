@@ -1,6 +1,7 @@
 //! A scope whose package is unknown fails closed (SEC-749; spec § 4
-//! "Evaluation order"): no `pkg:` rule decides its execution, but every
-//! `pkg:` rule's value settings apply to it, and the strictest action wins
+//! "Evaluation order" step 6): no `pkg:` rule decides its execution, nor
+//! does an `obj:` rule that does not match its bare qualname, but the value
+//! settings of all those rules apply to it, and the strictest action wins
 //! (`Allow` < `Redact` < `Drop`). A scope whose package is known is
 //! classified exactly as before.
 //!
@@ -97,18 +98,15 @@ action = \"redact\"
     assert_eq!(resolution.value_policy().decide(ValueKind::Arg, "password"), ValueAction::Drop);
 }
 
-/// Only `pkg:` rules are floors: a `file:` or `obj:` rule that does not
-/// match the scope contributes nothing, also when its package is unknown.
+/// A `file:` rule is tested against the scope's path, which is known, so a
+/// `file:` rule that does not match contributes nothing, also when the
+/// scope's package is unknown.
 #[test]
-fn a_non_matching_file_or_obj_rule_is_not_a_floor() {
+fn a_non_matching_file_rule_is_not_a_floor() {
     let classifier = classifier(&format!(
         "{ALLOW_ALL}
 [[scope.rules]]
 selector = \"file:glob:/elsewhere/**\"
-value_default = \"drop\"
-
-[[scope.rules]]
-selector = \"obj:literal:other.handler\"
 value_default = \"drop\"
 "
     ));
@@ -116,6 +114,73 @@ value_default = \"drop\"
     assert!(resolution.module_unresolved());
     assert_eq!(resolution.value_policy().decide(ValueKind::Local, "secret"), ValueAction::Allow);
     assert_eq!(resolution.value_policy().default_action(), ValueAction::Allow);
+}
+
+/// With the module unknown, the scope's `obj:` name is its bare qualname, so
+/// an `obj:` rule written for a module-qualified name cannot be tested
+/// against it. Its value settings apply as a floor.
+#[test]
+fn an_obj_rule_on_a_module_qualified_name_is_a_floor() {
+    let classifier = classifier(&format!(
+        "{ALLOW_ALL}
+[[scope.rules]]
+selector = \"obj:glob:myapp.billing.*\"
+exec = \"skip\"
+value_default = \"drop\"
+"
+    ));
+    let resolution = classifier.classify(&ScopeQuery::new(OUTSIDE).with_qualname("charge"));
+    assert!(resolution.module_unresolved());
+    assert_eq!(resolution.object_name(), Some("charge"));
+    assert_eq!(resolution.exec(), ExecDecision::Trace, "a floor decides nothing about execution");
+    assert_eq!(resolution.matched_rule_index(), None);
+    assert_eq!(resolution.value_policy().decide(ValueKind::Local, "card"), ValueAction::Drop);
+    assert_eq!(resolution.value_policy().default_action(), ValueAction::Drop);
+
+    // With the module known the rule is tested as written.
+    let billing = classifier.classify(&ScopeQuery::new(OUTSIDE).with_qualname("charge").with_module_hint("myapp.billing"));
+    assert_eq!(billing.exec(), ExecDecision::Skip);
+    assert_eq!(billing.value_policy().decide(ValueKind::Local, "card"), ValueAction::Drop);
+    let other = classifier.classify(&ScopeQuery::new(OUTSIDE).with_qualname("charge").with_module_hint("tools.report"));
+    assert_eq!(other.exec(), ExecDecision::Trace);
+    assert_eq!(other.value_policy().decide(ValueKind::Local, "card"), ValueAction::Allow);
+}
+
+/// An `obj:` rule that matches the bare qualname applies normally: it is a
+/// matching rule (it decides execution too), not a floor.
+#[test]
+fn an_obj_rule_matching_the_bare_qualname_applies_normally() {
+    let classifier = classifier(&format!(
+        "{ALLOW_ALL}
+[[scope.rules]]
+selector = \"obj:literal:migrate\"
+exec = \"skip\"
+value_default = \"redact\"
+"
+    ));
+    let resolution = classifier.classify(&ScopeQuery::new(OUTSIDE).with_qualname("migrate"));
+    assert!(resolution.module_unresolved());
+    assert_eq!(resolution.exec(), ExecDecision::Skip, "the rule matched");
+    assert!(resolution.matched_rule_index().is_some());
+    assert_eq!(resolution.value_policy().decide(ValueKind::Local, "x"), ValueAction::Redact);
+}
+
+/// An `obj:` floor never widens: a permissive one leaves a stricter own
+/// decision as it is.
+#[test]
+fn an_obj_floor_never_relaxes_a_value() {
+    let classifier = classifier(
+        "[scope]
+default_exec = \"trace\"
+default_value_action = \"redact\"
+
+[[scope.rules]]
+selector = \"obj:glob:myapp.public.*\"
+value_default = \"allow\"
+",
+    );
+    let resolution = classifier.classify(&ScopeQuery::new(OUTSIDE).with_qualname("show"));
+    assert_eq!(resolution.value_policy().decide(ValueKind::Local, "x"), ValueAction::Redact);
 }
 
 #[test]

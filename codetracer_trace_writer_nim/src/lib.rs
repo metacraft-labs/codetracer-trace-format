@@ -489,7 +489,6 @@ extern "C" {
     // ----- Trace reader (NewTraceReader) -----
 
     fn ct_reader_open_bytes(data: *const std::ffi::c_void, length: usize) -> *mut std::ffi::c_void;
-    fn ct_reader_refresh_bytes(h: *mut std::ffi::c_void, data: *const std::ffi::c_void, length: usize) -> i32;
     fn ct_reader_open(path: *const std::os::raw::c_char) -> *mut std::ffi::c_void;
     fn ct_reader_refresh(h: *mut std::ffi::c_void, path: *const std::os::raw::c_char) -> i32;
     fn ct_reader_close(h: *mut std::ffi::c_void);
@@ -3881,34 +3880,66 @@ pub struct MetaDatReader {
 // Same rationale as NimTraceWriter — single-threaded Nim library, exclusive access.
 unsafe impl Send for MetaDatReader {}
 
+/// The `len` bytes at `ptr`, a field of a parsed `meta.dat` that the Nim
+/// library owns, or no bytes when `ptr` is NULL.
+///
+/// The C ABI answers an empty field with NULL and a length of 0, and a slice
+/// may not be built from NULL even when it is empty.
+///
+/// # Safety
+///
+/// A non-null `ptr` must point at `len` initialised bytes that stay valid and
+/// unchanged for `'a`.
+unsafe fn nim_bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if ptr.is_null() {
+        &[]
+    } else {
+        std::slice::from_raw_parts(ptr, len)
+    }
+}
+
 impl MetaDatReader {
     /// Parse a binary meta.dat blob.
+    ///
+    /// The program, workdir, arguments and recorder_id are UTF-8
+    /// (`internal-files.md` §"Metadata (meta.dat)"). A blob in which one of
+    /// them is not is refused here, the error naming the field, so the
+    /// getters below only ever decode bytes this check accepted.
     pub fn parse(data: &[u8]) -> Result<Self, Box<dyn Error>> {
         ensure_nim_initialized();
         let h = unsafe { ct_read_meta_dat(data.as_ptr(), data.len()) };
         if h.is_null() {
-            Err(last_error().into())
-        } else {
-            Ok(MetaDatReader { handle: h })
+            return Err(last_error().into());
         }
+        // Wrapped before the check, so a refusal drops the reader and its
+        // `Drop` frees the Nim handle.
+        let reader = MetaDatReader { handle: h };
+        reader.check_strings_are_utf8()?;
+        Ok(reader)
+    }
+
+    /// `Err` for the first string field, in `meta.dat` order, that is not
+    /// UTF-8, worded as the pure-Rust decoder words it.
+    fn check_strings_are_utf8(&self) -> Result<(), Box<dyn Error>> {
+        std::str::from_utf8(self.program_bytes()).map_err(|e| format!("meta.dat: program not UTF-8: {e}"))?;
+        for i in 0..self.args_count() {
+            std::str::from_utf8(self.arg_bytes(i)).map_err(|e| format!("meta.dat: arg {i} not UTF-8: {e}"))?;
+        }
+        std::str::from_utf8(self.workdir_bytes()).map_err(|e| format!("meta.dat: workdir not UTF-8: {e}"))?;
+        std::str::from_utf8(self.recorder_id_bytes()).map_err(|e| format!("meta.dat: recorder_id not UTF-8: {e}"))?;
+        Ok(())
     }
 
     /// The traced program path.
     pub fn program(&self) -> &str {
-        unsafe {
-            let mut len: usize = 0;
-            let ptr = ct_meta_dat_program(self.handle, &mut len);
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len))
-        }
+        // `parse` refuses a blob whose program is not UTF-8, so this cannot fail.
+        std::str::from_utf8(self.program_bytes()).expect("validated by MetaDatReader::parse")
     }
 
     /// The working directory at recording time.
     pub fn workdir(&self) -> &str {
-        unsafe {
-            let mut len: usize = 0;
-            let ptr = ct_meta_dat_workdir(self.handle, &mut len);
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len))
-        }
+        // `parse` refuses a blob whose workdir is not UTF-8, so this cannot fail.
+        std::str::from_utf8(self.workdir_bytes()).expect("validated by MetaDatReader::parse")
     }
 
     /// Number of command-line arguments.
@@ -3917,32 +3948,58 @@ impl MetaDatReader {
     }
 
     /// Get the command-line argument at `idx`, or `None` if out of range.
+    ///
+    /// An empty argument is `Some("")`: for an index in range the C ABI's
+    /// NULL is an empty field, not a missing one.
     pub fn arg(&self, idx: usize) -> Option<&str> {
         if idx >= self.args_count() {
             return None;
         }
-        unsafe {
-            let mut len: usize = 0;
-            let ptr = ct_meta_dat_arg(self.handle, idx, &mut len);
-            if ptr.is_null() {
-                None
-            } else {
-                Some(std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len)))
-            }
-        }
+        // `parse` refuses a blob with an argument that is not UTF-8, so this
+        // cannot fail.
+        Some(std::str::from_utf8(self.arg_bytes(idx)).expect("validated by MetaDatReader::parse"))
     }
 
     /// The recorder identifier string.
     pub fn recorder_id(&self) -> &str {
+        // `parse` refuses a blob whose recorder_id is not UTF-8, so this
+        // cannot fail.
+        std::str::from_utf8(self.recorder_id_bytes()).expect("validated by MetaDatReader::parse")
+    }
+
+    // The fields live in the parsed contents the handle owns, which only
+    // `Drop` frees, so each borrow below is valid for as long as `&self`.
+
+    fn program_bytes(&self) -> &[u8] {
+        let mut len: usize = 0;
         unsafe {
-            let mut len: usize = 0;
+            let ptr = ct_meta_dat_program(self.handle, &mut len);
+            nim_bytes(ptr, len)
+        }
+    }
+
+    fn workdir_bytes(&self) -> &[u8] {
+        let mut len: usize = 0;
+        unsafe {
+            let ptr = ct_meta_dat_workdir(self.handle, &mut len);
+            nim_bytes(ptr, len)
+        }
+    }
+
+    /// The bytes of argument `idx`, which the caller has checked is in range.
+    fn arg_bytes(&self, idx: usize) -> &[u8] {
+        let mut len: usize = 0;
+        unsafe {
+            let ptr = ct_meta_dat_arg(self.handle, idx, &mut len);
+            nim_bytes(ptr, len)
+        }
+    }
+
+    fn recorder_id_bytes(&self) -> &[u8] {
+        let mut len: usize = 0;
+        unsafe {
             let ptr = ct_meta_dat_recorder_id(self.handle, &mut len);
-            // The C ABI answers an empty id with NULL and a length of 0, and
-            // a slice may not be built from NULL even when it is empty.
-            if ptr.is_null() {
-                return "";
-            }
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len))
+            nim_bytes(ptr, len)
         }
     }
 }
@@ -3979,8 +4036,21 @@ pub enum PathTableKind {
 ///
 /// All complex data (steps, values, calls, IO events) is returned as JSON
 /// strings. The caller is responsible for parsing them.
+///
+/// Every string the handle returns is UTF-8 (`internal-files.md` §"Metadata
+/// (meta.dat)" and §"Interning Tables"); bytes that are not are reported as an
+/// error, never replaced. The `meta.dat` program and workdir are read and
+/// checked when the handle is opened and after each successful refresh, and
+/// kept here, so [`program`](Self::program) and [`workdir`](Self::workdir)
+/// cannot fail. A trace whose program or workdir is not UTF-8 is refused at
+/// open.
 pub struct NimTraceReaderHandle {
     handle: *mut std::ffi::c_void,
+    /// The `meta.dat` program, as read when the handle was opened or last
+    /// refreshed with a program and workdir that are UTF-8.
+    program: String,
+    /// The `meta.dat` workdir, as read alongside `program`.
+    workdir: String,
 }
 
 impl std::fmt::Debug for NimTraceReaderHandle {
@@ -3995,19 +4065,25 @@ unsafe impl Send for NimTraceReaderHandle {}
 /// Helper: read a heap-allocated buffer from Nim into a Rust `String`, then free it.
 ///
 /// A null pointer is the C ABI's failure signal and callers check it first;
-/// an empty name is a NON-null buffer of length 0, which still has to be
-/// freed. Freeing only when `len > 0` leaked every empty name's buffer.
-fn read_nim_buffer(ptr: *mut u8, len: usize) -> String {
+/// here it is an error as well, not an empty string. An empty name is a
+/// NON-null buffer of length 0, which still has to be freed. Freeing only
+/// when `len > 0` leaked every empty name's buffer.
+///
+/// The names in the interning tables and the `meta.dat` strings are UTF-8
+/// (`internal-files.md` §"Interning Tables" and §"Metadata (meta.dat)"), and
+/// so is the JSON the reader builds from them. Bytes that are not UTF-8 are
+/// an error, and the buffer is freed on that path as on every other.
+fn read_nim_buffer(ptr: *mut u8, len: usize) -> Result<String, Box<dyn Error>> {
     if ptr.is_null() {
-        return String::new();
+        return Err(last_error().into());
     }
-    let s = if len == 0 {
-        String::new()
+    let text = if len == 0 {
+        Ok(String::new())
     } else {
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len)) }.to_string()
+        std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }).map(str::to_owned)
     };
     unsafe { ct_free_buffer(ptr) };
-    s
+    text.map_err(|e| format!("trace string is not UTF-8: {e}").into())
 }
 
 /// The scalar fields of one call record, in `calls.dat` order:
@@ -4023,6 +4099,9 @@ pub type RecordedEntryFields = (u64, u64, u64);
 
 impl NimTraceReaderHandle {
     /// Open a `.ct` trace file for reading.
+    ///
+    /// A trace whose `meta.dat` program or workdir is not UTF-8 is refused,
+    /// and the Nim reader closed.
     pub fn open(path: &str) -> Result<Self, Box<dyn Error>> {
         ensure_nim_initialized();
         let c_path = CString::new(path)?;
@@ -4030,42 +4109,94 @@ impl NimTraceReaderHandle {
         if h.is_null() {
             Err(last_error().into())
         } else {
-            Ok(Self { handle: h })
+            Self::with_metadata(h)
         }
     }
 
     /// Open a CTFS image through the supplier's checked owned-byte parser.
     /// The supplier copies the bytes before returning; it never reopens a path.
+    ///
+    /// A trace whose `meta.dat` program or workdir is not UTF-8 is refused,
+    /// and the Nim reader closed.
     pub fn from_bytes(data: &[u8]) -> Result<Self, Box<dyn Error>> {
         ensure_nim_initialized();
         let handle = unsafe { ct_reader_open_bytes(data.as_ptr().cast(), data.len()) };
         if handle.is_null() {
             Err(last_error().into())
         } else {
-            Ok(Self { handle })
+            Self::with_metadata(handle)
         }
+    }
+
+    /// Wrap the open Nim reader `handle`, reading its program and workdir.
+    ///
+    /// The wrapper is built first, so when either string is refused the
+    /// error drops it and `Drop` closes `handle`.
+    fn with_metadata(handle: *mut std::ffi::c_void) -> Result<Self, Box<dyn Error>> {
+        let mut reader = Self {
+            handle,
+            program: String::new(),
+            workdir: String::new(),
+        };
+        reader.reload_metadata()?;
+        Ok(reader)
+    }
+
+    /// Read the image's `meta.dat` program and workdir into this handle.
+    ///
+    /// When either is not UTF-8 the error names it and neither kept value
+    /// changes.
+    fn reload_metadata(&mut self) -> Result<(), Box<dyn Error>> {
+        let program = self.metadata_string(ct_reader_program, "program")?;
+        let workdir = self.metadata_string(ct_reader_workdir, "workdir")?;
+        self.program = program;
+        self.workdir = workdir;
+        Ok(())
+    }
+
+    /// One `meta.dat` string through `read` (`ct_reader_program` or
+    /// `ct_reader_workdir`), which answers a buffer that is freed here, or
+    /// NULL on failure.
+    fn metadata_string(
+        &self,
+        read: unsafe extern "C" fn(*mut std::ffi::c_void, *mut usize) -> *mut u8,
+        field: &str,
+    ) -> Result<String, Box<dyn Error>> {
+        let mut len: usize = 0;
+        let ptr = unsafe { read(self.handle, &mut len) };
+        read_nim_buffer(ptr, len).map_err(|e| Box::<dyn Error>::from(format!("meta.dat: {field}: {e}")))
     }
 
     /// Replace the owned image only after the complete candidate parses.
     /// A rejected candidate leaves this handle's previous image intact.
+    ///
+    /// The candidate is opened as [`from_bytes`](Self::from_bytes) opens an
+    /// image, which also checks that its `meta.dat` program and workdir are
+    /// UTF-8, and replaces this handle's image only when that succeeds. A
+    /// candidate refused for either reason leaves the handle's image,
+    /// [`program`](Self::program) and [`workdir`](Self::workdir) as they were.
     pub fn refresh_from_bytes(&mut self, data: &[u8]) -> Result<(), Box<dyn Error>> {
-        let result = unsafe { ct_reader_refresh_bytes(self.handle, data.as_ptr().cast(), data.len()) };
-        if result != 0 {
-            Err(last_error().into())
-        } else {
-            Ok(())
-        }
+        let mut candidate = Self::from_bytes(data)?;
+        std::mem::swap(self, &mut candidate);
+        Ok(())
     }
 
     /// Refresh this handle from a growing `.ct` file, preserving the opaque
     /// handle identity while making newly-committed CTFS FileEntry sizes visible.
+    ///
+    /// After a successful refresh the `meta.dat` program and workdir are read
+    /// again. When either is not UTF-8 this returns `Err` naming it. The
+    /// refresh cannot be undone at that point: the handle reads the refreshed
+    /// file, and only [`program`](Self::program) and
+    /// [`workdir`](Self::workdir) keep the values read before, so drop the
+    /// handle after an `Err`, as after any other failed refresh.
     pub fn refresh(&mut self, path: &str) -> Result<(), Box<dyn Error>> {
         let c_path = CString::new(path)?;
         let rc = unsafe { ct_reader_refresh(self.handle, c_path.as_ptr()) };
         if rc != 0 {
             Err(last_error().into())
         } else {
-            Ok(())
+            self.reload_metadata()
         }
     }
 
@@ -4125,7 +4256,7 @@ impl NimTraceReaderHandle {
         if ptr.is_null() {
             return Err(last_error().into());
         }
-        Ok(read_nim_buffer(ptr, len))
+        read_nim_buffer(ptr, len)
     }
 
     pub fn function(&self, id: u64) -> Result<String, Box<dyn Error>> {
@@ -4134,7 +4265,7 @@ impl NimTraceReaderHandle {
         if ptr.is_null() {
             return Err(last_error().into());
         }
-        Ok(read_nim_buffer(ptr, len))
+        read_nim_buffer(ptr, len)
     }
 
     pub fn type_name(&self, id: u64) -> Result<String, Box<dyn Error>> {
@@ -4143,7 +4274,7 @@ impl NimTraceReaderHandle {
         if ptr.is_null() {
             return Err(last_error().into());
         }
-        Ok(read_nim_buffer(ptr, len))
+        read_nim_buffer(ptr, len)
     }
 
     pub fn varname(&self, id: u64) -> Result<String, Box<dyn Error>> {
@@ -4152,7 +4283,7 @@ impl NimTraceReaderHandle {
         if ptr.is_null() {
             return Err(last_error().into());
         }
-        Ok(read_nim_buffer(ptr, len))
+        read_nim_buffer(ptr, len)
     }
 
     /// P1.3: return the addressable column count of `line_index0`
@@ -4184,7 +4315,7 @@ impl NimTraceReaderHandle {
         if ptr.is_null() {
             return Err(last_error().into());
         }
-        Ok(read_nim_buffer(ptr, len))
+        read_nim_buffer(ptr, len)
     }
 
     /// Returns variable values for step N as a JSON array string.
@@ -4194,7 +4325,7 @@ impl NimTraceReaderHandle {
         if ptr.is_null() {
             return Err(last_error().into());
         }
-        Ok(read_nim_buffer(ptr, len))
+        read_nim_buffer(ptr, len)
     }
 
     /// Returns call record by key as a JSON string.
@@ -4204,7 +4335,7 @@ impl NimTraceReaderHandle {
         if ptr.is_null() {
             return Err(last_error().into());
         }
-        Ok(read_nim_buffer(ptr, len))
+        read_nim_buffer(ptr, len)
     }
 
     /// Returns the innermost call record enclosing the given step as a JSON string.
@@ -4214,7 +4345,7 @@ impl NimTraceReaderHandle {
         if ptr.is_null() {
             return Err(last_error().into());
         }
-        Ok(read_nim_buffer(ptr, len))
+        read_nim_buffer(ptr, len)
     }
 
     /// Returns IO event by index as a JSON string.
@@ -4224,7 +4355,7 @@ impl NimTraceReaderHandle {
         if ptr.is_null() {
             return Err(last_error().into());
         }
-        Ok(read_nim_buffer(ptr, len))
+        read_nim_buffer(ptr, len)
     }
 
     // --- Structured data access (no JSON) ---
@@ -4556,17 +4687,20 @@ impl NimTraceReaderHandle {
     // --- Metadata ---
 
     /// Get the program name from trace metadata.
+    ///
+    /// Read and checked to be UTF-8 when the handle was opened, and again on
+    /// each successful refresh; a refresh whose program or workdir is not
+    /// UTF-8 returns `Err` and leaves this value as it was.
     pub fn program(&self) -> String {
-        let mut len: usize = 0;
-        let ptr = unsafe { ct_reader_program(self.handle, &mut len) };
-        read_nim_buffer(ptr, len)
+        self.program.clone()
     }
 
     /// Get the working directory from trace metadata.
+    ///
+    /// Read and checked alongside [`program`](Self::program), with the same
+    /// behaviour on refresh.
     pub fn workdir(&self) -> String {
-        let mut len: usize = 0;
-        let ptr = unsafe { ct_reader_workdir(self.handle, &mut len) };
-        read_nim_buffer(ptr, len)
+        self.workdir.clone()
     }
 }
 

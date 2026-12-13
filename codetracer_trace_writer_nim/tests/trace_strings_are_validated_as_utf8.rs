@@ -287,18 +287,18 @@ fn overwritten(image: &[u8], name: &str, with: &[u8]) -> Vec<u8> {
 enum Name {
     Path,
     Function,
-    TypeName,
+    Type,
     Varname,
 }
 
 impl Name {
-    const ALL: [Name; 4] = [Name::Path, Name::Function, Name::TypeName, Name::Varname];
+    const ALL: [Name; 4] = [Name::Path, Name::Function, Name::Type, Name::Varname];
 
     fn of(self, names: &Names) -> &'static str {
         match self {
             Name::Path => names.path,
             Name::Function => names.function,
-            Name::TypeName => names.type_name,
+            Name::Type => names.type_name,
             Name::Varname => names.varname,
         }
     }
@@ -307,7 +307,7 @@ impl Name {
         match self {
             Name::Path => reader.path(ids.path),
             Name::Function => reader.function(ids.function),
-            Name::TypeName => reader.type_name(ids.type_name),
+            Name::Type => reader.type_name(ids.type_name),
             Name::Varname => reader.varname(ids.varname),
         }
     }
@@ -344,7 +344,7 @@ fn a_function_name_that_is_not_utf8_is_an_error() {
 
 #[test]
 fn a_type_name_that_is_not_utf8_is_an_error() {
-    check_lookup_is_refused(Name::TypeName);
+    check_lookup_is_refused(Name::Type);
 }
 
 #[test]

@@ -271,6 +271,97 @@ action = "redact"
     assert_eq!(policy.decide(ValueKind::Local, "user"), ValueAction::Allow);
 }
 
+/// A return value is named after its code object: the bare qualname when the
+/// module is unknown. A `ret:` pattern written for the module-qualified name
+/// cannot be tested against it, so its action applies too.
+#[test]
+fn a_module_qualified_ret_pattern_applies_when_the_module_is_unknown() {
+    let classifier = classifier(&format!(
+        "{ALLOW_ALL}
+[[scope.rules]]
+selector = \"file:glob:/srv/**\"
+
+[[scope.rules.value_patterns]]
+selector = \"ret:glob:myapp.billing.*.token\"
+action = \"redact\"
+"
+    ));
+    let unknown = classifier.classify(&ScopeQuery::new(OUTSIDE).with_qualname("Account.token"));
+    assert!(unknown.module_unresolved());
+    assert_eq!(unknown.value_policy().decide(ValueKind::Return, "Account.token"), ValueAction::Redact);
+
+    // With the module known the pattern is tested as written.
+    let known = classifier.classify(&ScopeQuery::new(OUTSIDE).with_qualname("Account.token").with_module_hint("myapp.billing"));
+    assert!(!known.module_unresolved());
+    let policy = known.value_policy();
+    assert_eq!(policy.decide(ValueKind::Return, "myapp.billing.Account.token"), ValueAction::Redact);
+    assert_eq!(policy.decide(ValueKind::Return, "myapp.billing.Account.other"), ValueAction::Allow);
+}
+
+/// The same holds for the `ret:` patterns of a rule that could not be
+/// evaluated (a floor).
+#[test]
+fn a_floors_ret_pattern_applies_to_a_return_value_when_the_module_is_unknown() {
+    let classifier = classifier(&format!(
+        "{ALLOW_ALL}
+[[scope.rules]]
+selector = \"pkg:glob:myapp.*\"
+
+[[scope.rules.value_patterns]]
+selector = \"ret:glob:myapp.vault.*\"
+action = \"drop\"
+"
+    ));
+    let resolution = classifier.classify(&ScopeQuery::new(OUTSIDE).with_qualname("read_key"));
+    assert_eq!(resolution.value_policy().decide(ValueKind::Return, "read_key"), ValueAction::Drop);
+}
+
+/// Only `ret:` patterns are matched against a qualified name. Other value
+/// patterns name plain identifiers and behave as before, and a `ret:`
+/// pattern that matches the name decides as before.
+#[test]
+fn only_ret_patterns_count_as_possibly_matching() {
+    let classifier = classifier(&format!(
+        "{ALLOW_ALL}
+[[scope.rules]]
+selector = \"file:glob:/srv/**\"
+
+[[scope.rules.value_patterns]]
+selector = \"local:literal:token\"
+action = \"redact\"
+
+[[scope.rules.value_patterns]]
+selector = \"ret:literal:compute\"
+action = \"redact\"
+"
+    ));
+    let resolution = classifier.classify(&ScopeQuery::new(OUTSIDE).with_qualname("compute"));
+    let policy = resolution.value_policy();
+    assert_eq!(policy.decide(ValueKind::Local, "user"), ValueAction::Allow);
+    assert_eq!(policy.decide(ValueKind::Local, "token"), ValueAction::Redact);
+    assert_eq!(policy.decide(ValueKind::Return, "compute"), ValueAction::Redact);
+}
+
+/// A permissive `ret:` pattern never widens a stricter decision.
+#[test]
+fn an_allow_ret_pattern_never_relaxes_a_return_value() {
+    let classifier = classifier(
+        "[scope]
+default_exec = \"trace\"
+default_value_action = \"redact\"
+
+[[scope.rules]]
+selector = \"file:glob:/srv/**\"
+
+[[scope.rules.value_patterns]]
+selector = \"ret:glob:myapp.public.*\"
+action = \"allow\"
+",
+    );
+    let resolution = classifier.classify(&ScopeQuery::new(OUTSIDE).with_qualname("show"));
+    assert_eq!(resolution.value_policy().decide(ValueKind::Return, "show"), ValueAction::Redact);
+}
+
 #[test]
 fn stricter_orders_allow_redact_drop() {
     use ValueAction::{Allow, Drop, Redact};

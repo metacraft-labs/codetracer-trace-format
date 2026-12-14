@@ -86,6 +86,10 @@ pub struct ValuePolicy {
     /// order" step 6): its `pkg:` rules, and its `obj:` rules that do not
     /// match its bare qualname. Each one can only make a decision stricter.
     unresolved_floors: Arc<[UnresolvedRuleFloor]>,
+    /// The scope's package is unknown, so a `ret:` pattern that does not
+    /// match a return value's name may be written for the module-qualified
+    /// name (spec § 4 "Evaluation order" step 6).
+    module_unresolved: bool,
 }
 
 /// The value settings of one rule whose selector could not be evaluated:
@@ -112,11 +116,17 @@ fn first_matching_action(patterns: &[CompiledValuePattern], selector_kind: Selec
 }
 
 impl ValuePolicy {
-    fn new(default_action: ValueAction, patterns: Arc<[CompiledValuePattern]>, unresolved_floors: Arc<[UnresolvedRuleFloor]>) -> Self {
+    fn new(
+        default_action: ValueAction,
+        patterns: Arc<[CompiledValuePattern]>,
+        unresolved_floors: Arc<[UnresolvedRuleFloor]>,
+        module_unresolved: bool,
+    ) -> Self {
         ValuePolicy {
             default_action,
             patterns,
             unresolved_floors,
+            module_unresolved,
         }
     }
 
@@ -138,7 +148,9 @@ impl ValuePolicy {
     /// its bare qualname) still applies its value settings, and the
     /// strictest of all these decisions wins (`Allow` < `Redact` < `Drop`):
     /// a scope whose package cannot be determined is redacted as if each
-    /// such rule might match it.
+    /// such rule might match it. For a return value of such a scope, every
+    /// `ret:` pattern that does not match its name (the bare qualname) also
+    /// counts, since it may be written for the module-qualified name.
     pub fn decide(&self, kind: ValueKind, name: &str) -> ValueAction {
         let selector_kind = kind.selector_kind();
         let mut action = first_matching_action(&self.patterns, selector_kind, name).unwrap_or(self.default_action);
@@ -148,6 +160,22 @@ impl ValuePolicy {
             }
             if let Some(floor_action) = floor.decide(selector_kind, name) {
                 action = action.stricter(floor_action);
+            }
+        }
+        // A return value is named after the code object that returns it,
+        // which is its bare qualname when the module is unknown; a `ret:`
+        // pattern that does not match that name may be written for the
+        // module-qualified one, so its action applies too, strictest
+        // winning (SEC-749; spec § 4 "Evaluation order" step 6).
+        if self.module_unresolved && kind == ValueKind::Return {
+            let floor_patterns = self.unresolved_floors.iter().flat_map(|floor| floor.patterns.iter());
+            for pattern in self.patterns.iter().chain(floor_patterns) {
+                if action == ValueAction::Drop {
+                    break;
+                }
+                if pattern.selector.kind() == selector_kind && !pattern.selector.matches(name) {
+                    action = action.stricter(pattern.action);
+                }
             }
         }
         action
@@ -391,7 +419,7 @@ impl Classifier {
         // The value default decides only the values no pattern matches, also
         // when it is `drop` and a later filter stated it (spec § 4
         // "Evaluation order"): it never discards an earlier filter's patterns.
-        let value_policy = Arc::new(ValuePolicy::new(value_default, patterns, unresolved_floors.into()));
+        let value_policy = Arc::new(ValuePolicy::new(value_default, patterns, unresolved_floors.into(), module_unresolved));
 
         ScopeResolution {
             exec,

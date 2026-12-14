@@ -167,8 +167,10 @@ pub fn resolve_defaults(
     current_exec: Option<ExecDirective>,
     current_value_action: Option<ValueAction>,
 ) -> FilterResult<ResolvedDefaults> {
-    let exec = parse_default_exec(&scope.default_exec, path, current_exec)?;
-    let value_action = parse_default_value_action(&scope.default_value_action, path, current_value_action)?;
+    // An omitted default is read as `"inherit"`: a later filter keeps the
+    // composed one, and the first filter, which has none to keep, is refused.
+    let exec = parse_default_exec(scope.default_exec.as_deref().unwrap_or("inherit"), path, current_exec)?;
+    let value_action = parse_default_value_action(scope.default_value_action.as_deref().unwrap_or("inherit"), path, current_value_action)?;
     Ok(ResolvedDefaults { exec, value_action })
 }
 
@@ -428,8 +430,13 @@ pub struct RawIo {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawScope {
-    pub default_exec: String,
-    pub default_value_action: String,
+    /// Omitted in a filter after the first, it keeps the composed default,
+    /// as `"inherit"` does (spec § 4 "Evaluation order" step 1).
+    #[serde(default)]
+    pub default_exec: Option<String>,
+    /// As `default_exec`.
+    #[serde(default)]
+    pub default_value_action: Option<String>,
     #[serde(default)]
     pub rules: Option<Vec<RawScopeRule>>,
 }

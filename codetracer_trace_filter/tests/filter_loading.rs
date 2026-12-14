@@ -189,6 +189,46 @@ fn the_first_filter_cannot_inherit_a_default() {
     }
 }
 
+/// A later filter may omit a `[scope]` default, which keeps the one
+/// composed so far, as `"inherit"` does (spec § 4 "Evaluation order" step 1).
+#[test]
+fn a_later_filter_may_omit_its_defaults() {
+    for second_scope in [
+        "[scope]\n",
+        "[scope]\ndefault_exec = \"trace\"\n",
+        "[scope]\ndefault_value_action = \"redact\"\n",
+    ] {
+        let config = inline_chain(&[filter_body("first", &scope("skip", "drop")), filter_body("second", second_scope)])
+            .unwrap_or_else(|err| panic!("chain with `{second_scope}` loads: {err}"));
+        let states_exec = second_scope.contains("default_exec");
+        let states_value = second_scope.contains("default_value_action");
+        assert_eq!(
+            config.default_exec(),
+            if states_exec { ExecDirective::Trace } else { ExecDirective::Skip },
+            "{second_scope}"
+        );
+        assert_eq!(
+            config.default_value_action(),
+            if states_value { ValueAction::Redact } else { ValueAction::Drop },
+            "{second_scope}"
+        );
+        assert_eq!(config.default_value_source(), usize::from(states_value), "{second_scope}");
+    }
+}
+
+/// The first filter has no composed default to keep, so it must state both.
+#[test]
+fn the_first_filter_must_state_both_defaults() {
+    for first_scope in [
+        "[scope]\n",
+        "[scope]\ndefault_exec = \"trace\"\n",
+        "[scope]\ndefault_value_action = \"allow\"\n",
+    ] {
+        let err = inline_chain(&[filter_body("first", first_scope)]).expect_err("there is nothing to keep");
+        assert_eq!(err.code, ErrorCode::InvalidPolicyValue, "{first_scope}");
+    }
+}
+
 #[test]
 fn scope_rules_take_tier_one_selectors_and_value_patterns_tier_two() {
     let project = Project::new();

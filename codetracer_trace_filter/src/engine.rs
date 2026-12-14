@@ -80,6 +80,13 @@ impl ValueKind {
 #[derive(Debug, Clone)]
 pub struct ValuePolicy {
     default_action: ValueAction,
+    /// The value defaults that composed `default_action`, each with the
+    /// index of the filter that stated it: the one the rule walk left in
+    /// force and, when a later filter stated it, the `[scope]` default. A
+    /// value a pattern decides is made stricter by every one of them stated
+    /// by a filter later than the pattern's (spec § 4 "A default only
+    /// tightens", SEC-824).
+    default_layers: Arc<[DefaultLayer]>,
     patterns: Arc<[CompiledValuePattern]>,
     /// The value settings of the rules that could not be tested against
     /// the scope because its package is unknown (spec § 4 "Evaluation
@@ -108,22 +115,38 @@ impl UnresolvedRuleFloor {
     }
 }
 
-fn first_matching_action(patterns: &[CompiledValuePattern], selector_kind: SelectorKind, name: &str) -> Option<ValueAction> {
+/// A value default and the index of the filter that stated it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DefaultLayer {
+    source_id: usize,
+    action: ValueAction,
+}
+
+fn first_matching_pattern<'a>(patterns: &'a [CompiledValuePattern], selector_kind: SelectorKind, name: &str) -> Option<&'a CompiledValuePattern> {
     patterns
         .iter()
         .find(|pattern| pattern.selector.kind() == selector_kind && pattern.selector.matches(name))
-        .map(|pattern| pattern.action)
+}
+
+fn first_matching_action(patterns: &[CompiledValuePattern], selector_kind: SelectorKind, name: &str) -> Option<ValueAction> {
+    first_matching_pattern(patterns, selector_kind, name).map(|pattern| pattern.action)
 }
 
 impl ValuePolicy {
     fn new(
-        default_action: ValueAction,
+        default_layers: Arc<[DefaultLayer]>,
         patterns: Arc<[CompiledValuePattern]>,
         unresolved_floors: Arc<[UnresolvedRuleFloor]>,
         module_unresolved: bool,
     ) -> Self {
+        let default_action = default_layers
+            .iter()
+            .map(|layer| layer.action)
+            .reduce(ValueAction::stricter)
+            .expect("a value policy has at least one value default");
         ValuePolicy {
             default_action,
+            default_layers,
             patterns,
             unresolved_floors,
             module_unresolved,
@@ -142,7 +165,10 @@ impl ValuePolicy {
 
     /// Evaluate the policy for a value of `kind` with identifier `name`.
     ///
-    /// The scope's own patterns and value default decide first. When the
+    /// The scope's own patterns and value default decide first: the first
+    /// pattern that matches the value, made stricter by every value default
+    /// stated by a later filter than the pattern's (spec § 4 "A default
+    /// only tightens"), or else the composed value default. When the
     /// scope's package is unknown, every rule that could not be tested
     /// against it (its `pkg:` rules, and its `obj:` rules that do not match
     /// its bare qualname) still applies its value settings, and the
@@ -153,7 +179,18 @@ impl ValuePolicy {
     /// counts, since it may be written for the module-qualified name.
     pub fn decide(&self, kind: ValueKind, name: &str) -> ValueAction {
         let selector_kind = kind.selector_kind();
-        let mut action = first_matching_action(&self.patterns, selector_kind, name).unwrap_or(self.default_action);
+        let mut action = match first_matching_pattern(&self.patterns, selector_kind, name) {
+            // A value default stated by a later filter than the pattern's
+            // only tightens it; a pattern relaxes a default only when its
+            // filter is the one that stated the default, or a later one
+            // (spec § 4 "A default only tightens", SEC-824).
+            Some(pattern) => self
+                .default_layers
+                .iter()
+                .filter(|layer| layer.source_id > pattern.source_id)
+                .fold(pattern.action, |action, layer| action.stricter(layer.action)),
+            None => self.default_action,
+        };
         for floor in self.unresolved_floors.iter() {
             if action == ValueAction::Drop {
                 break; // nothing is stricter
@@ -324,6 +361,8 @@ pub struct Classifier {
     config: Arc<TraceFilterConfig>,
     default_exec: ExecDecision,
     default_value_action: ValueAction,
+    /// Index of the filter whose `[scope]` stated `default_value_action`.
+    default_value_source: usize,
     rules: Arc<[CompiledScopeRule]>,
 }
 
@@ -332,12 +371,14 @@ impl Classifier {
     pub fn new(config: TraceFilterConfig) -> Self {
         let default_exec = config.default_exec().into();
         let default_value_action = config.default_value_action();
+        let default_value_source = config.default_value_source();
         let rules = compile_rules(config.rules());
 
         Classifier {
             config: Arc::new(config),
             default_exec,
             default_value_action,
+            default_value_source,
             rules,
         }
     }
@@ -375,8 +416,11 @@ impl Classifier {
         }
 
         let mut exec = self.default_exec;
-        let mut value_default = self.default_value_action;
-        let mut patterns: Arc<[CompiledValuePattern]> = Arc::from(Vec::new());
+        let mut value_default = DefaultLayer {
+            source_id: self.default_value_source,
+            action: self.default_value_action,
+        };
+        let mut patterns: Vec<CompiledValuePattern> = Vec::new();
         let mut matched_rule_index = None;
         let mut matched_rule_source = context.source_id;
         let mut matched_rule_reason = None;
@@ -399,9 +443,20 @@ impl Classifier {
                     exec = rule_exec;
                 }
                 if let Some(rule_value) = rule.value_default {
-                    value_default = rule_value;
+                    value_default = DefaultLayer {
+                        source_id: rule.source_id,
+                        action: rule_value,
+                    };
                 }
-                patterns = rule.value_patterns.clone();
+                // A matching rule's patterns go ahead of those already
+                // collected; a rule without patterns adds none and removes
+                // none (spec § 4 "Evaluation order" step 3).
+                if !rule.value_patterns.is_empty() {
+                    let earlier = std::mem::take(&mut patterns);
+                    patterns.reserve(rule.value_patterns.len() + earlier.len());
+                    patterns.extend(rule.value_patterns.iter().cloned());
+                    patterns.extend(earlier);
+                }
                 matched_rule_index = Some(rule.index);
                 matched_rule_source = Some(rule.source_id);
                 matched_rule_reason = rule.reason.clone();
@@ -416,10 +471,25 @@ impl Classifier {
             }
         }
 
-        // The value default decides only the values no pattern matches, also
-        // when it is `drop` and a later filter stated it (spec § 4
-        // "Evaluation order"): it never discards an earlier filter's patterns.
-        let value_policy = Arc::new(ValuePolicy::new(value_default, patterns, unresolved_floors.into(), module_unresolved));
+        // A value default only tightens what an earlier filter set (spec § 4
+        // "A default only tightens", SEC-824). A rule's `value_default`
+        // replaces the composed one, but a `[scope]` default stated by a
+        // later filter than that rule's still applies, strictest winning.
+        // Each default keeps the index of its filter, so that it tightens
+        // only the patterns of earlier filters.
+        let mut default_layers = vec![value_default];
+        if self.default_value_source > value_default.source_id {
+            default_layers.push(DefaultLayer {
+                source_id: self.default_value_source,
+                action: self.default_value_action,
+            });
+        }
+        let value_policy = Arc::new(ValuePolicy::new(
+            default_layers.into(),
+            patterns.into(),
+            unresolved_floors.into(),
+            module_unresolved,
+        ));
 
         ScopeResolution {
             exec,
@@ -796,22 +866,11 @@ exec = "trace"
         assert_eq!(password, ValueAction::Redact);
     }
 
-    // EXPECTED FAILURE (strict). Trace-Filters.md does not say how the value
-    // policies of several matching rules compose (codetracer-trace-format-spec
-    // issue `2026-11-29-a-later-filters-exec-only-rule-drops-an-earlier-filters-redaction-patterns.md`).
-    // `classify` replaces the value patterns with those of each later matching
-    // rule, including one that has none, so the builtin's redaction is lost.
-    // The assertion below is the property the issue proposes: a later filter
-    // that only traces the same scope must not stop the redaction.
-    //
-    // `should_panic` is pinned to the unique message of that one assertion,
-    // so the test stays green only while the defect is present:
-    // * fixed: nothing panics, and libtest fails it ("did not panic");
-    // * fixture broken: the panic message differs, and libtest fails it.
-    // When the issue is fixed, remove `should_panic` and keep the assertion.
+    /// A later filter whose rule only traces the same scope keeps the
+    /// builtin's redaction: a rule without value patterns adds none and
+    /// removes none (spec § 4 "Evaluation order" step 3).
     #[test]
-    #[should_panic(expected = "DEFECT STILL PRESENT: a later exec-only rule relaxed an earlier filter's redaction")]
-    fn expected_failure_a_later_exec_only_rule_keeps_an_earlier_redaction() {
+    fn a_later_exec_only_rule_keeps_an_earlier_redaction() {
         let (password, exec, source) = classify_password_through_chain(&[REDACTING_BUILTIN, EXEC_ONLY_PROJECT]);
         // Fixture: the project rule matched last and traces the scope.
         assert_eq!(exec, ExecDecision::Trace, "fixture: the composed chain traces app.auth");
@@ -820,7 +879,7 @@ exec = "trace"
         assert_eq!(
             password,
             ValueAction::Redact,
-            "DEFECT STILL PRESENT: a later exec-only rule relaxed an earlier filter's redaction"
+            "a later exec-only rule relaxed an earlier filter's redaction"
         );
     }
 

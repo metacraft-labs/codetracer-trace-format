@@ -701,14 +701,26 @@ fn module_names_are_derived_from_python_package_paths() {
     assert_eq!(module_from_relative(""), None);
 }
 
-/// Two filters in one project's `.codetracer/`, loaded in order.
-fn chain(project: &Project, bodies: [&str; 2]) -> Classifier {
+/// Filters in one project's `.codetracer/`, loaded in order.
+fn chain(project: &Project, bodies: &[&str]) -> Classifier {
     let paths: Vec<PathBuf> = bodies
         .iter()
         .enumerate()
         .map(|(index, body)| project.filter(&format!("filter-{index}.toml"), &filter_body(&format!("chain-{index}"), body)))
         .collect();
     Classifier::new(TraceFilterConfig::from_paths(&paths).expect("chain loads"))
+}
+
+/// The value policy of `app.auth`'s `login` under `bodies`.
+fn auth_policy(bodies: &[&str]) -> codetracer_trace_filter::ValuePolicy {
+    let project = Project::new();
+    let classifier = chain(&project, bodies);
+    classify(&classifier, &project, "app/auth.py", Some("login")).value_policy().clone()
+}
+
+/// A filter that states only a `[scope]` value default.
+fn scope_default(value: &str) -> String {
+    format!("[scope]\ndefault_exec = \"trace\"\ndefault_value_action = \"{value}\"")
 }
 
 /// An earlier filter: its rule for `app.auth` allows the `user_id` argument.
@@ -725,41 +737,35 @@ selector = "arg:literal:user_id"
 action = "allow"
 "#;
 
-/// A later filter's `[scope]` default never reaches a value that a pattern
-/// of an earlier filter's rule matches.
+/// An earlier filter, shaped like the builtin default: its rule for every
+/// package redacts the `password` argument.
+const EARLIER_REDACTS_PASSWORD: &str = r#"
+[scope]
+default_exec = "trace"
+default_value_action = "allow"
+
+[[scope.rules]]
+selector = "pkg:glob:*"
+
+[[scope.rules.value_patterns]]
+selector = "arg:literal:password"
+action = "redact"
+"#;
+
+/// SEC-824: a later filter's `[scope]` default tightens a value an earlier
+/// filter's pattern allows (spec § 4 "A default only tightens").
 #[test]
-fn a_later_filters_default_does_not_reach_a_value_an_earlier_pattern_matches() {
-    let project = Project::new();
-    let classifier = chain(
-        &project,
-        [
-            EARLIER_ALLOWS_USER_ID,
-            "[scope]\ndefault_exec = \"trace\"\ndefault_value_action = \"redact\"",
-        ],
-    );
-    let resolution = classify(&classifier, &project, "app/auth.py", Some("login"));
-    let policy = resolution.value_policy();
+fn a_later_filters_default_tightens_an_earlier_allow_pattern() {
+    let policy = auth_policy(&[EARLIER_ALLOWS_USER_ID, &scope_default("redact")]);
     assert_eq!(policy.default_action(), ValueAction::Redact);
-    assert_eq!(policy.decide(ValueKind::Arg, "user_id"), ValueAction::Allow);
+    assert_eq!(policy.decide(ValueKind::Arg, "user_id"), ValueAction::Redact);
     assert_eq!(policy.decide(ValueKind::Arg, "password"), ValueAction::Redact);
 }
 
-/// The same holds when the later `[scope]` default is `drop`: a composed
-/// value default of `drop` does not discard the earlier filter's patterns,
-/// so its pattern still decides `user_id` and only an unnamed value is
-/// dropped.
+/// SEC-824: an earlier `allow` pattern and a later `drop` default give `drop`.
 #[test]
-fn a_later_drop_default_does_not_reach_a_value_an_earlier_pattern_matches() {
-    let project = Project::new();
-    let classifier = chain(
-        &project,
-        [
-            EARLIER_ALLOWS_USER_ID,
-            "[scope]\ndefault_exec = \"trace\"\ndefault_value_action = \"drop\"",
-        ],
-    );
-    let resolution = classify(&classifier, &project, "app/auth.py", Some("login"));
-    let policy = resolution.value_policy();
+fn a_later_drop_default_drops_a_value_an_earlier_pattern_allows() {
+    let policy = auth_policy(&[EARLIER_ALLOWS_USER_ID, &scope_default("drop")]);
     assert_eq!(policy.default_action(), ValueAction::Drop, "the composed value default is drop");
     assert_eq!(
         policy.decide(ValueKind::Arg, "password"),
@@ -768,20 +774,195 @@ fn a_later_drop_default_does_not_reach_a_value_an_earlier_pattern_matches() {
     );
     assert_eq!(
         policy.decide(ValueKind::Arg, "user_id"),
-        ValueAction::Allow,
-        "a later drop default reached a value an earlier filter's pattern matches"
+        ValueAction::Drop,
+        "a later drop default tightens the earlier filter's allow"
     );
 }
 
-/// A rule's `drop` value default leaves the rule's own patterns in force,
-/// whatever `[scope]` default a later filter states.
+/// SEC-824: an earlier `redact` pattern stays in force under a later `allow`
+/// default: a later default never relaxes it.
+#[test]
+fn a_later_allow_default_keeps_an_earlier_redaction() {
+    let policy = auth_policy(&[EARLIER_REDACTS_PASSWORD, &scope_default("allow")]);
+    assert_eq!(policy.decide(ValueKind::Arg, "password"), ValueAction::Redact);
+    assert_eq!(
+        policy.decide(ValueKind::Arg, "user_id"),
+        ValueAction::Allow,
+        "an unnamed value takes the default"
+    );
+}
+
+/// SEC-824: an earlier `redact` pattern and a later `drop` default give `drop`.
+#[test]
+fn a_later_drop_default_drops_a_value_an_earlier_pattern_redacts() {
+    let policy = auth_policy(&[EARLIER_REDACTS_PASSWORD, &scope_default("drop")]);
+    assert_eq!(policy.decide(ValueKind::Arg, "password"), ValueAction::Drop);
+    assert_eq!(policy.decide(ValueKind::Arg, "user_id"), ValueAction::Drop);
+}
+
+/// An earlier `drop` pattern stays in force under a later `allow` default.
+#[test]
+fn a_later_allow_default_keeps_an_earlier_drop() {
+    const EARLIER_DROPS_PASSWORD: &str = r#"
+[scope]
+default_exec = "trace"
+default_value_action = "allow"
+
+[[scope.rules]]
+selector = "pkg:glob:*"
+
+[[scope.rules.value_patterns]]
+selector = "arg:literal:password"
+action = "drop"
+"#;
+    let policy = auth_policy(&[EARLIER_DROPS_PASSWORD, &scope_default("allow")]);
+    assert_eq!(policy.decide(ValueKind::Arg, "password"), ValueAction::Drop);
+    assert_eq!(policy.decide(ValueKind::Arg, "user_id"), ValueAction::Allow);
+}
+
+/// A later filter's rule `value_default` tightens an earlier filter's
+/// pattern for the scope it matches, as a later `[scope]` default does.
+#[test]
+fn a_later_rules_value_default_tightens_an_earlier_allow_pattern() {
+    const LATER_RULE_REDACTS_ITS_SCOPE: &str = r#"
+[scope]
+default_exec = "trace"
+default_value_action = "allow"
+
+[[scope.rules]]
+selector = "pkg:app.auth"
+value_default = "redact"
+"#;
+    let policy = auth_policy(&[EARLIER_ALLOWS_USER_ID, LATER_RULE_REDACTS_ITS_SCOPE]);
+    assert_eq!(policy.default_action(), ValueAction::Redact);
+    assert_eq!(policy.decide(ValueKind::Arg, "user_id"), ValueAction::Redact);
+}
+
+/// Within one filter, a rule's `value_default` replaces that filter's own
+/// `[scope]` default for the scope the rule matches, so only the rule's
+/// default is the later filter's word there: an earlier redaction stays a
+/// redaction, and the filter's `[scope]` `drop` does not apply to it.
+#[test]
+fn a_filters_own_rule_replaces_its_scope_default_for_an_earlier_pattern() {
+    const USER_DROPS_BUT_ALLOWS_APP_AUTH: &str = r#"
+[scope]
+default_exec = "trace"
+default_value_action = "drop"
+
+[[scope.rules]]
+selector = "pkg:app.auth"
+value_default = "allow"
+"#;
+    let policy = auth_policy(&[EARLIER_REDACTS_PASSWORD, USER_DROPS_BUT_ALLOWS_APP_AUTH]);
+    assert_eq!(policy.default_action(), ValueAction::Allow);
+    assert_eq!(policy.decide(ValueKind::Arg, "password"), ValueAction::Redact);
+    assert_eq!(policy.decide(ValueKind::Arg, "user_id"), ValueAction::Allow);
+}
+
+/// A later pattern that names a value relaxes an earlier redaction
+/// explicitly, also under its own filter's `drop` default. A default stated
+/// by a filter later still than that pattern's tightens it again.
+#[test]
+fn only_a_later_pattern_relaxes_an_earlier_redaction() {
+    const LATER_ALLOWS_PASSWORD_UNDER_DROP: &str = r#"
+[scope]
+default_exec = "trace"
+default_value_action = "drop"
+
+[[scope.rules]]
+selector = "pkg:app.auth"
+
+[[scope.rules.value_patterns]]
+selector = "arg:literal:password"
+action = "allow"
+"#;
+    let policy = auth_policy(&[EARLIER_REDACTS_PASSWORD, LATER_ALLOWS_PASSWORD_UNDER_DROP]);
+    assert_eq!(
+        policy.decide(ValueKind::Arg, "password"),
+        ValueAction::Allow,
+        "the later pattern relaxes it"
+    );
+    assert_eq!(policy.decide(ValueKind::Arg, "user_id"), ValueAction::Drop);
+
+    let policy = auth_policy(&[EARLIER_REDACTS_PASSWORD, LATER_ALLOWS_PASSWORD_UNDER_DROP, &scope_default("redact")]);
+    assert_eq!(
+        policy.decide(ValueKind::Arg, "password"),
+        ValueAction::Redact,
+        "a default stated after the relaxing pattern tightens it"
+    );
+}
+
+/// SEC-824: an earlier rule's `value_default` does not relax a later
+/// filter's `[scope]` default: the composed default is the stricter of the
+/// two. A later filter's own rule still replaces its `[scope]` default.
+#[test]
+fn an_earlier_rules_value_default_does_not_relax_a_later_scope_default() {
+    const EARLIER_RULE_ALLOWS_ALL: &str = r#"
+[scope]
+default_exec = "trace"
+default_value_action = "allow"
+
+[[scope.rules]]
+selector = "pkg:glob:*"
+value_default = "allow"
+"#;
+    let policy = auth_policy(&[EARLIER_RULE_ALLOWS_ALL, &scope_default("drop")]);
+    assert_eq!(policy.default_action(), ValueAction::Drop);
+    assert_eq!(policy.decide(ValueKind::Local, "anything"), ValueAction::Drop);
+
+    const LATER_RULE_ALLOWS_ITS_SCOPE: &str = r#"
+[scope]
+default_exec = "trace"
+default_value_action = "drop"
+
+[[scope.rules]]
+selector = "pkg:app.auth"
+value_default = "allow"
+"#;
+    let policy = auth_policy(&[EARLIER_RULE_ALLOWS_ALL, LATER_RULE_ALLOWS_ITS_SCOPE]);
+    assert_eq!(
+        policy.default_action(),
+        ValueAction::Allow,
+        "a filter's own rule replaces its own [scope] default"
+    );
+}
+
+/// The user's own later filters still decide among themselves: with an
+/// environment `[scope]` drop and then a command-line `[scope]` allow, the
+/// composed default is the command line's `allow`, and a project filter's
+/// `allow` (a pattern, or a rule's `value_default`) is not tightened by the
+/// environment's `drop` it overrides.
+#[test]
+fn the_users_last_default_decides_among_the_users_filters() {
+    const PROJECT_ALLOWS: &str = r#"
+[scope]
+default_exec = "trace"
+default_value_action = "allow"
+
+[[scope.rules]]
+selector = "pkg:app.auth"
+value_default = "allow"
+
+[[scope.rules.value_patterns]]
+selector = "arg:literal:user_id"
+action = "allow"
+"#;
+    let policy = auth_policy(&[PROJECT_ALLOWS, &scope_default("drop"), &scope_default("allow")]);
+    assert_eq!(policy.default_action(), ValueAction::Allow);
+    assert_eq!(policy.decide(ValueKind::Arg, "user_id"), ValueAction::Allow);
+    assert_eq!(policy.decide(ValueKind::Arg, "anything"), ValueAction::Allow);
+
+    // Control: the same chain without the command line's `allow` drops both.
+    let policy = auth_policy(&[PROJECT_ALLOWS, &scope_default("drop")]);
+    assert_eq!(policy.decide(ValueKind::Arg, "user_id"), ValueAction::Drop);
+    assert_eq!(policy.decide(ValueKind::Arg, "anything"), ValueAction::Drop);
+}
+
+/// A rule's `drop` value default leaves the rule's own patterns in force. A
+/// later filter's `[scope]` default can only tighten them (SEC-824).
 #[test]
 fn a_rules_own_patterns_survive_its_drop_value_default() {
-    let project = Project::new();
-    let classifier = chain(
-        &project,
-        [
-            r#"
+    const RULE_DROPS_BUT_ALLOWS_USER_ID: &str = r#"
 [scope]
 default_exec = "trace"
 default_value_action = "allow"
@@ -793,13 +974,34 @@ value_default = "drop"
 [[scope.rules.value_patterns]]
 selector = "arg:literal:user_id"
 action = "allow"
-"#,
-            "[scope]\ndefault_exec = \"trace\"\ndefault_value_action = \"redact\"",
-        ],
-    );
-    let resolution = classify(&classifier, &project, "app/auth.py", Some("login"));
-    let policy = resolution.value_policy();
+"#;
+    let policy = auth_policy(&[RULE_DROPS_BUT_ALLOWS_USER_ID, &scope_default("allow")]);
     assert_eq!(policy.default_action(), ValueAction::Drop);
     assert_eq!(policy.decide(ValueKind::Arg, "user_id"), ValueAction::Allow);
     assert_eq!(policy.decide(ValueKind::Arg, "password"), ValueAction::Drop);
+
+    let policy = auth_policy(&[RULE_DROPS_BUT_ALLOWS_USER_ID, &scope_default("redact")]);
+    assert_eq!(policy.default_action(), ValueAction::Drop);
+    assert_eq!(
+        policy.decide(ValueKind::Arg, "user_id"),
+        ValueAction::Redact,
+        "the later redact default tightens it"
+    );
+    assert_eq!(policy.decide(ValueKind::Arg, "password"), ValueAction::Drop);
+}
+
+/// A later filter's rule that states no patterns keeps an earlier filter's
+/// redaction, whether it states only `exec`, a `value_default`, or nothing
+/// in `[scope]` (spec § 4 "Evaluation order" steps 1 and 3).
+#[test]
+fn a_later_rule_without_patterns_keeps_an_earlier_redaction() {
+    for later in [
+        "[scope]\ndefault_exec = \"trace\"\ndefault_value_action = \"allow\"\n\n[[scope.rules]]\nselector = \"pkg:app.auth\"\nexec = \"trace\"",
+        "[scope]\ndefault_exec = \"trace\"\ndefault_value_action = \"allow\"\n\n[[scope.rules]]\nselector = \"pkg:app.auth\"\nvalue_default = \"allow\"",
+        "[scope]\n\n[[scope.rules]]\nselector = \"pkg:app.auth\"\nexec = \"trace\"",
+    ] {
+        let policy = auth_policy(&[EARLIER_REDACTS_PASSWORD, later]);
+        assert_eq!(policy.decide(ValueKind::Arg, "password"), ValueAction::Redact, "{later}");
+        assert_eq!(policy.decide(ValueKind::Arg, "user_id"), ValueAction::Allow, "{later}");
+    }
 }

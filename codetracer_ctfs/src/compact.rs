@@ -111,7 +111,12 @@ pub fn read_v6_header(data: &[u8]) -> Result<Option<(Profile, WholeFileCompressi
     match data[5] {
         crate::header::VERSION => return Ok(None),
         VERSION_6 => {}
-        v => return Err(CtfsError::InvalidVersion(v)),
+        v => {
+            return Err(CtfsError::InvalidVersion {
+                found: v,
+                accepted: vec![crate::header::VERSION, VERSION_6],
+            })
+        }
     }
     if data.len() < V6_HEADER_SIZE {
         return Err(refused(format!("CTFS version-6 header is only {} bytes, not 24 (§1c)", data.len())));

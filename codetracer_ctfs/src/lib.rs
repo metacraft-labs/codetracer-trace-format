@@ -66,7 +66,13 @@ use std::fmt;
 pub enum CtfsError {
     Io(std::io::Error),
     InvalidMagic,
-    InvalidVersion(u8),
+    /// A container version this path does not read. `found` is the version
+    /// byte; `accepted` is the set that path reads, in the order it was given
+    /// to the check.
+    InvalidVersion {
+        found: u8,
+        accepted: Vec<u8>,
+    },
     InvalidBlockSize(u32),
     FileNotFound(String),
     TooManyFiles,
@@ -86,13 +92,19 @@ impl fmt::Display for CtfsError {
         match self {
             CtfsError::Io(e) => write!(f, "I/O error: {}", e),
             CtfsError::InvalidMagic => write!(f, "invalid CTFS magic bytes"),
-            CtfsError::InvalidVersion(v) => write!(
-                f,
-                "unsupported CTFS container version {v}: this reader reads version {} and version {}, and a container of \
-                 any other version is re-recorded rather than read (ctfs-container.md §2, \"Older versions are refused\")",
-                header::VERSION,
-                compact::VERSION_6
-            ),
+            CtfsError::InvalidVersion { found, accepted } => {
+                write!(f, "unsupported CTFS container version {found}: this reader reads ")?;
+                for (i, version) in accepted.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(if i + 1 == accepted.len() { " and " } else { ", " })?;
+                    }
+                    write!(f, "version {version}")?;
+                }
+                write!(
+                    f,
+                    ", and a container of any other version is re-recorded rather than read (ctfs-container.md §2, \"Older versions are refused\")"
+                )
+            }
             CtfsError::InvalidBlockSize(s) => write!(f, "invalid block size: {}", s),
             CtfsError::FileNotFound(n) => write!(f, "file not found: {}", n),
             CtfsError::TooManyFiles => write!(f, "too many files in container"),
@@ -633,7 +645,7 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
 
         let err = CtfsReader::open(&path).err().expect("a v3 container must be refused");
-        assert!(matches!(err, CtfsError::InvalidVersion(3)), "{err:?}");
+        assert!(matches!(err, CtfsError::InvalidVersion { found: 3, .. }), "{err:?}");
         let msg = err.to_string();
         assert!(msg.contains("version 3") && msg.contains("version 5"), "{msg}");
     }
@@ -747,9 +759,9 @@ mod tests {
         }
 
         let err = CtfsReader::open(&path).err().expect("a v2 container must be refused");
-        assert!(matches!(err, CtfsError::InvalidVersion(2)), "{err:?}");
+        assert!(matches!(err, CtfsError::InvalidVersion { found: 2, .. }), "{err:?}");
         let err = ConcurrentCtfsReader::open(&path).err().expect("a v2 container must be refused");
-        assert!(matches!(err, CtfsError::InvalidVersion(2)), "{err:?}");
+        assert!(matches!(err, CtfsError::InvalidVersion { found: 2, .. }), "{err:?}");
     }
 
     #[test]

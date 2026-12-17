@@ -11,7 +11,8 @@ pub const MAGIC: [u8; 5] = [0xC0, 0xDE, 0x72, 0xAC, 0xE2];
 /// older container says which meaning it was written under, so a reader that
 /// accepted one would either read a small member's mapping block as its
 /// content or keep every writer of the old layout alive. A container of any
-/// other version is refused by [`Header::read_from`], naming the version.
+/// other version is refused by [`Header::read_from`], naming the version
+/// found and exactly the versions that call accepts.
 ///
 /// Bytes 6 and 7 are the encryption method and the maximum shard count, as
 /// they were in version 4. The header carries no compression field:
@@ -148,7 +149,10 @@ impl Header {
         let mut ver = [0u8; 1];
         r.read_exact(&mut ver)?;
         if !versions.contains(&ver[0]) {
-            return Err(CtfsError::InvalidVersion(ver[0]));
+            return Err(CtfsError::InvalidVersion {
+                found: ver[0],
+                accepted: versions.to_vec(),
+            });
         }
         let mut tag_bytes = [0u8; 2];
         r.read_exact(&mut tag_bytes)?;

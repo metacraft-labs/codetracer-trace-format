@@ -723,6 +723,25 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
 
+    #[test]
+    fn a_member_document_that_is_not_utf8_is_refused_naming_the_call() {
+        // `b"a\x80"` and `b"a\x81"` would both decode lossily to "a\u{FFFD}".
+        for bytes in [b"[\"a\x80\"]".to_vec(), b"[\"a\x81\"]".to_vec()] {
+            match member_document("ct_marker_labels_json", bytes) {
+                MemberAnswer::Refused(err) => {
+                    assert!(err.starts_with("ct_marker_labels_json: "), "{err}");
+                    assert!(err.contains("not UTF-8"), "{err}");
+                    assert!(!err.contains('\u{FFFD}'), "{err}");
+                }
+                other => panic!("bytes that are not UTF-8 were answered as {other:?}"),
+            }
+        }
+        assert_eq!(
+            member_document("ct_linehits_json", "[\"ünï\",1]".as_bytes().to_vec()),
+            MemberAnswer::Document("[\"ünï\",1]".to_string())
+        );
+    }
+
     fn write_trace_with_staged_call_args(dir: &Path) -> PathBuf {
         let mut writer = create_trace_writer("ctfs_arg_roundtrip", &[], TraceEventsFileFormat::Ctfs);
         let events_path = dir.join("trace.json");
@@ -1258,6 +1277,17 @@ pub enum MemberAnswer {
     Refused(String),
 }
 
+/// A member's JSON document as text. Bytes that are not UTF-8 are refused,
+/// naming the call, rather than replaced: the adapter hands out no text it
+/// changed (the Nim side writes names into these documents as hex, so this
+/// guards the answer rather than a case a well-formed member produces).
+fn member_document(what: &str, bytes: Vec<u8>) -> MemberAnswer {
+    match String::from_utf8(bytes) {
+        Ok(text) => MemberAnswer::Document(text),
+        Err(e) => MemberAnswer::Refused(format!("{what}: the member document is not UTF-8: {}", e.utf8_error())),
+    }
+}
+
 fn member_answer(what: &str, call: impl FnOnce(*mut *mut u8, *mut usize) -> i32) -> MemberAnswer {
     ensure_nim_initialized();
     let mut buf: *mut u8 = std::ptr::null_mut();
@@ -1266,7 +1296,7 @@ fn member_answer(what: &str, call: impl FnOnce(*mut *mut u8, *mut usize) -> i32)
         0 => {
             let bytes = unsafe { std::slice::from_raw_parts(buf, len) }.to_vec();
             unsafe { ct_free_buffer(buf) };
-            MemberAnswer::Document(String::from_utf8_lossy(&bytes).into_owned())
+            member_document(what, bytes)
         }
         1 => MemberAnswer::Absent,
         _ => MemberAnswer::Refused(format!("{what}: {}", last_error())),

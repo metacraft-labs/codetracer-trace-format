@@ -1266,7 +1266,13 @@ fn member_answer(what: &str, call: impl FnOnce(*mut *mut u8, *mut usize) -> i32)
         0 => {
             let bytes = unsafe { std::slice::from_raw_parts(buf, len) }.to_vec();
             unsafe { ct_free_buffer(buf) };
-            MemberAnswer::Document(String::from_utf8_lossy(&bytes).into_owned())
+            // A member document is text, like the other names this reader
+            // hands out. Bytes that are not UTF-8 are refused, naming the
+            // member, rather than replaced.
+            match std::str::from_utf8(&bytes) {
+                Ok(text) => MemberAnswer::Document(text.to_owned()),
+                Err(e) => MemberAnswer::Refused(format!("{what}: member document is not UTF-8: {e}")),
+            }
         }
         1 => MemberAnswer::Absent,
         _ => MemberAnswer::Refused(format!("{what}: {}", last_error())),

@@ -324,6 +324,15 @@ pub struct PathVersion {
     pub count: u64,
 }
 
+/// A recorded name is UTF-8 (`internal-files.md` §"Interning Tables").
+///
+/// Bytes that are not are an error naming `field`. A caller that must show
+/// such a name uses the raw-byte accessor (`path`, `varname`, or the function
+/// and type records) instead of this string.
+pub(crate) fn utf8_name(bytes: Vec<u8>, field: &str) -> Result<String, String> {
+    String::from_utf8(bytes).map_err(|e| format!("{field} is not UTF-8: {e}"))
+}
+
 /// A reader over a container's binary interning tables, resolving interned
 /// records by id with O(1) random access.
 pub struct InterningTablesReader {
@@ -502,9 +511,13 @@ impl InterningTablesReader {
         Ok(Some(FileTable::from_record(lls)))
     }
 
-    /// Resolve a path id to its file path as a `String` (lossy UTF-8).
+    /// Resolve a path id to its file path as a `String`.
+    ///
+    /// A path is UTF-8 (`internal-files.md` §"Interning Tables"). Bytes that
+    /// are not are an error naming the field. [`Self::path`] returns those
+    /// bytes for a caller that must show the path.
     pub fn path_str(&self, path_id: u64) -> Result<String, String> {
-        Ok(String::from_utf8_lossy(&self.path(path_id)?).into_owned())
+        utf8_name(self.path(path_id)?, "path")
     }
 
     /// Every `paths.dat` entry's version, in path-id order.
@@ -614,9 +627,13 @@ impl InterningTablesReader {
         Ok(self.varnames.record(name_id as usize)?.into_owned())
     }
 
-    /// Resolve a variable-name id to its name as a `String` (lossy UTF-8).
+    /// Resolve a variable-name id to its name as a `String`.
+    ///
+    /// A variable name is UTF-8 (`internal-files.md` §"Interning Tables").
+    /// Bytes that are not are an error naming the field. [`Self::varname`]
+    /// returns those bytes for a caller that must show the name.
     pub fn varname_str(&self, name_id: u64) -> Result<String, String> {
-        Ok(String::from_utf8_lossy(&self.varnames.record(name_id as usize)?).into_owned())
+        utf8_name(self.varname(name_id)?, "varname")
     }
 }
 

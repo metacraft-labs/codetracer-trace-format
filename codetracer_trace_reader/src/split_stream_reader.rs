@@ -279,9 +279,12 @@ fn assemble(
         let t = tables
             .type_record(type_id as u64)
             .map_err(|e| format!("split-stream reader: type {type_id} is unreadable: {e}"))?;
+        let kind = t.type_kind().unwrap_or(TypeKind::Raw);
+        let lang_type =
+            crate::interning_tables_reader::utf8_name(t.lang_type, "lang_type").map_err(|e| format!("split-stream reader: type {type_id}: {e}"))?;
         out.push(TraceLowLevelEvent::Type(TypeRecord {
-            kind: t.type_kind().unwrap_or(TypeKind::Raw),
-            lang_type: String::from_utf8_lossy(&t.lang_type).into_owned(),
+            kind,
+            lang_type,
             specific_info: TypeSpecificInfo::None,
         }));
     }
@@ -334,10 +337,12 @@ fn assemble(
         let (path_id, line) = f
             .path_id_and_line(&space)
             .map_err(|e| format!("split-stream reader: function {function_id} has an undecodable position: {e:?}"))?;
+        let name = crate::interning_tables_reader::utf8_name(f.name, "function name")
+            .map_err(|e| format!("split-stream reader: function {function_id}: {e}"))?;
         out.push(TraceLowLevelEvent::Function(FunctionRecord {
             path_id: PathId(path_id),
             line: Line(line),
-            name: String::from_utf8_lossy(&f.name).into_owned(),
+            name,
         }));
     }
 
@@ -391,6 +396,8 @@ fn assemble(
             io_by_step.entry(rec.step_id).or_default().push((
                 codetracer_trace_writer::event_stream::event_log_kind(rec.kind).map_err(|e| format!("split-stream reader: I/O event {idx}: {e}"))?,
                 String::from_utf8_lossy(&rec.metadata).into_owned(),
+                // I/O write content (stdout/stderr bytes) is not a name and
+                // may be arbitrary bytes, so it stays a lossy decode.
                 String::from_utf8_lossy(&rec.content).into_owned(),
             ));
         }

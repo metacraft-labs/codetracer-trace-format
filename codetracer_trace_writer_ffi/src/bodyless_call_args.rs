@@ -293,3 +293,54 @@ fn every_return_variant_a_nested_bodyless_call_drops_only_its_own_values() {
         check(variant, Shape::NestedOuterBody);
     }
 }
+
+/// Only variable values are dropped. A value-stream event a body-less callee
+/// staged, here a binding, describes a place that outlives the call: it
+/// stays staged and reaches the caller's next step, as in the Nim writer,
+/// which drops `pendingValues` and keeps its other staged events.
+#[test]
+fn a_bodyless_call_keeps_the_value_stream_events_it_staged() {
+    use codetracer_trace_reader::value_stream_reader::ValueStreamReader;
+    use codetracer_trace_writer::value_stream::ValueStreamEvent;
+
+    for variant in [
+        ReturnVariant::Plain,
+        ReturnVariant::Int,
+        ReturnVariant::IntByTypeId,
+        ReturnVariant::Raw,
+        ReturnVariant::Cbor,
+        ReturnVariant::Exception,
+    ] {
+        let h = in_memory_writer("ffi_bodyless_call_keeps_events");
+        let path = c(PATH);
+        let (g, type_id) = unsafe {
+            let g = trace_writer_ensure_function_id(h, c("g").as_ptr(), path.as_ptr(), 10);
+            let type_id = trace_writer_ensure_type_id(h, INT_KIND, c("int").as_ptr());
+            (g, type_id)
+        };
+        unsafe { trace_writer_register_step(h, path.as_ptr(), 1) };
+        call_with_arg(h, g, "x", 7, type_id);
+        let name = c("p");
+        assert_eq!(unsafe { trace_writer_bind_variable(h, name.as_ptr(), 42) }, 0, "{}", last_error());
+        finish_return(h, variant, type_id);
+        unsafe { trace_writer_register_step(h, path.as_ptr(), 2) };
+        let bytes = close_to_bytes(h);
+
+        let mut ctfs = codetracer_ctfs::CtfsReader::from_bytes(bytes).unwrap();
+        let records = ValueStreamReader::open(&mut ctfs).unwrap().unwrap().read_all().unwrap();
+        let caller = records.last().expect("the caller's next step");
+        assert!(
+            !caller.events.iter().any(|e| matches!(e, ValueStreamEvent::StepValues { .. })),
+            "{}: x must not reach the caller's next step: {caller:?}",
+            variant.name()
+        );
+        assert!(
+            caller
+                .events
+                .iter()
+                .any(|e| matches!(e, ValueStreamEvent::BindVariable { place: 42, .. })),
+            "{}: the binding staged inside the body-less call must stay staged: {caller:?}",
+            variant.name()
+        );
+    }
+}

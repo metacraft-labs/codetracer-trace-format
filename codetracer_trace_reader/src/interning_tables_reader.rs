@@ -324,6 +324,18 @@ pub struct PathVersion {
     pub count: u64,
 }
 
+/// A recorded name as text, or an error naming `field`.
+///
+/// The interning tables hold the bytes a recorder gave them
+/// (`internal-files.md` §"Metadata (meta.dat)"), so a name need not be UTF-8.
+/// Every reader hands a name out as text only when it is: bytes that are not
+/// are refused, never replaced, because a lossy decode reads `b"a\x80"` and
+/// `b"a\x81"` as one name. A caller that must show such a name uses the
+/// raw-byte accessor (`path`, `varname`, or the function and type records).
+pub(crate) fn utf8_name(bytes: Vec<u8>, field: &str) -> Result<String, String> {
+    String::from_utf8(bytes).map_err(|e| format!("{field} is not UTF-8: {e}"))
+}
+
 /// A reader over a container's binary interning tables, resolving interned
 /// records by id with O(1) random access.
 pub struct InterningTablesReader {
@@ -502,9 +514,12 @@ impl InterningTablesReader {
         Ok(Some(FileTable::from_record(lls)))
     }
 
-    /// Resolve a path id to its file path as a `String` (lossy UTF-8).
+    /// Resolve a path id to its file path as a `String`.
+    ///
+    /// Bytes that are not UTF-8 are an error naming the field. [`Self::path`]
+    /// returns them as recorded, for a caller that must show the path.
     pub fn path_str(&self, path_id: u64) -> Result<String, String> {
-        Ok(String::from_utf8_lossy(&self.path(path_id)?).into_owned())
+        utf8_name(self.path(path_id)?, "path")
     }
 
     /// Every `paths.dat` entry's version, in path-id order.
@@ -614,9 +629,13 @@ impl InterningTablesReader {
         Ok(self.varnames.record(name_id as usize)?.into_owned())
     }
 
-    /// Resolve a variable-name id to its name as a `String` (lossy UTF-8).
+    /// Resolve a variable-name id to its name as a `String`.
+    ///
+    /// Bytes that are not UTF-8 are an error naming the field.
+    /// [`Self::varname`] returns them as recorded, for a caller that must show
+    /// the name.
     pub fn varname_str(&self, name_id: u64) -> Result<String, String> {
-        Ok(String::from_utf8_lossy(&self.varnames.record(name_id as usize)?).into_owned())
+        utf8_name(self.varname(name_id)?, "varname")
     }
 }
 

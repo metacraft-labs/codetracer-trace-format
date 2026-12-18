@@ -43,8 +43,11 @@
 //! arrives. A call, a return, or an exec record that is not a step closes the
 //! open step, and events that arrive while none is open are staged for the
 //! next step; events still staged when the trace ends go to the last step
-//! (`trace-events.md` §"Recorder Integration — Staging Values"). Events before
-//! the very first `Step` belong to step 0.
+//! (`trace-events.md` §"Recorder Integration — Staging Values"). The exception
+//! is a call that returns without a step: the events staged since that call
+//! are dropped at the return, and the ones staged before it stay
+//! (§"A call that returns without a step"). Events before the very first
+//! `Step` belong to step 0.
 //!
 //! # Per-record wire format
 //!
@@ -480,6 +483,26 @@ pub struct ValueStreamBuilder {
     /// Bytes the next value-carrying event stores in place of its own CBOR
     /// encoding: a value a caller handed over already encoded.
     blob_override: Option<Vec<u8>>,
+    /// How many steps [`Self::on_step`] has opened. A call records this, and
+    /// its return compares it, to tell a body step from a call that emitted
+    /// none (`trace-events.md` §"A call that returns without a step").
+    step_count: u64,
+    /// One frame per `Call` not yet returned, innermost last. `start`'s
+    /// `<toplevel>` call is a `Call` too and is pushed; it emits the entry
+    /// step, so its return finds the count moved and drops nothing.
+    open_calls: Vec<OpenCall>,
+}
+
+/// What a `Call` captured after closing the open step: how much of `current`
+/// was already staged, and how many steps had been emitted. A return that
+/// finds the step count unchanged restores `current` to this point.
+struct OpenCall {
+    events_len: usize,
+    /// Pairs in the leading `StepValues` event. Zero when that event is absent.
+    /// Several values share one event, so the event count alone cannot name
+    /// the values staged after the call.
+    step_values_len: usize,
+    entry_step: u64,
 }
 
 impl Default for ValueStreamBuilder {
@@ -498,6 +521,8 @@ impl ValueStreamBuilder {
             staging: false,
             last_step_record: None,
             blob_override: None,
+            step_count: 0,
+            open_calls: Vec::new(),
         }
     }
 
@@ -516,6 +541,7 @@ impl ValueStreamBuilder {
     /// values were staged while no step was open — make the staged values
     /// this step's.
     fn on_step(&mut self) {
+        self.step_count += 1;
         if self.staging {
             self.staging = false;
         } else if self.seen_step {
@@ -535,6 +561,31 @@ impl ValueStreamBuilder {
         if self.seen_step && !self.staging {
             self.records.push(std::mem::take(&mut self.current));
             self.staging = true;
+        }
+    }
+
+    /// Remember how much is staged, and the step count, once the caller's
+    /// step has been closed. Only events that arrive after this belong to
+    /// the callee.
+    fn on_call(&mut self) {
+        self.close_step();
+        let (events_len, step_values_len) = staged_mark(&self.current);
+        self.open_calls.push(OpenCall {
+            events_len,
+            step_values_len,
+            entry_step: self.step_count,
+        });
+    }
+
+    /// Close a pending body step, then drop what this call staged when it
+    /// emitted no step. Values staged before the call stay, for the next step.
+    fn on_return(&mut self) {
+        self.close_step();
+        let Some(frame) = self.open_calls.pop() else {
+            return;
+        };
+        if self.step_count == frame.entry_step {
+            restore_staged(&mut self.current, frame.events_len, frame.step_values_len);
         }
     }
 
@@ -570,8 +621,10 @@ impl ValueStreamBuilder {
             }
             // A call or a return closes the open step: values that follow it
             // are staged for the next step (`trace-events.md` §"Recorder
-            // Integration — Staging Values").
-            TraceLowLevelEvent::Call(_) | TraceLowLevelEvent::Return(_) => self.close_step(),
+            // Integration — Staging Values"). A return of a call that emitted
+            // no step then drops what was staged since the call.
+            TraceLowLevelEvent::Call(_) => self.on_call(),
+            TraceLowLevelEvent::Return(_) => self.on_return(),
             TraceLowLevelEvent::Value(fv) => self.push_step_value(fv),
             TraceLowLevelEvent::BindVariable(BindVariableRecord { variable_id, place }) => {
                 self.current.events.push(ValueStreamEvent::BindVariable {
@@ -687,6 +740,40 @@ impl ValueStreamBuilder {
         }
         self.records
     }
+}
+
+/// How much of `record` is staged: the event count, and the number of pairs
+/// in its leading `StepValues` event (zero when there is none).
+fn staged_mark(record: &ValueRecordEntry) -> (usize, usize) {
+    let step_values_len = match record.events.first() {
+        Some(ValueStreamEvent::StepValues { values }) => values.len(),
+        _ => 0,
+    };
+    (record.events.len(), step_values_len)
+}
+
+/// Put `record` back to the mark taken at `register_call`. Values registered
+/// after the call share the one leading `StepValues` event with values
+/// registered before it, so both the event list and that event's pairs are
+/// cut. An empty `StepValues` event is removed.
+fn restore_staged(record: &mut ValueRecordEntry, events_len: usize, step_values_len: usize) {
+    let had_step_values = step_values_len > 0;
+    let mut events = std::mem::take(&mut record.events);
+    let step_values = if matches!(events.first(), Some(ValueStreamEvent::StepValues { .. })) {
+        let ValueStreamEvent::StepValues { mut values } = events.remove(0) else {
+            unreachable!("the first event matched StepValues");
+        };
+        values.truncate(step_values_len);
+        values
+    } else {
+        Vec::new()
+    };
+    let keep_other = if had_step_values { events_len.saturating_sub(1) } else { events_len };
+    events.truncate(keep_other);
+    if !step_values.is_empty() {
+        events.insert(0, ValueStreamEvent::StepValues { values: step_values });
+    }
+    record.events = events;
 }
 
 /// Add `values` to `record`'s `StepValues` event. A record carries at most

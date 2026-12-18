@@ -921,4 +921,150 @@ mod tests {
     fn CellValueEvent(place: Place, value: ValueRecord) -> TraceLowLevelEvent {
         TraceLowLevelEvent::CellValue(CellValueRecord { place, value })
     }
+
+    /// `trace-events.md` §"A call that returns without a step" (spec commit
+    /// 910bc80). Values staged after `register_call` belong to the callee's
+    /// first step. When that step never comes, the return drops them. Values
+    /// staged before the call, or after the return, stay staged for the next
+    /// step. A nested body-less call drops only what it staged.
+    #[test]
+    fn a_call_that_returns_without_a_step_drops_what_it_staged() {
+        use codetracer_trace_types::{BindVariableRecord, CallRecord, FunctionId, Line, PathId, ReturnRecord, StepRecord};
+
+        let step = |l: i64| {
+            TraceLowLevelEvent::Step(StepRecord {
+                path_id: PathId(0),
+                line: Line(l),
+            })
+        };
+        let value = |id: usize| {
+            TraceLowLevelEvent::Value(FullValueRecord {
+                variable_id: VariableId(id),
+                value: int_value(id as i64),
+            })
+        };
+        let call = |id: usize| {
+            TraceLowLevelEvent::Call(CallRecord {
+                function_id: FunctionId(id),
+                args: vec![],
+            })
+        };
+        let ret = TraceLowLevelEvent::Return(ReturnRecord { return_value: int_value(0) });
+        let bind = |id: usize| {
+            TraceLowLevelEvent::BindVariable(BindVariableRecord {
+                variable_id: VariableId(id),
+                place: Place(id as i64),
+            })
+        };
+        let names = |rec: &ValueRecordEntry| -> Vec<u64> {
+            rec.events
+                .iter()
+                .flat_map(|e| match e {
+                    ValueStreamEvent::StepValues { values } => values.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                    _ => vec![],
+                })
+                .collect()
+        };
+        let binds = |rec: &ValueRecordEntry| -> Vec<u64> {
+            rec.events
+                .iter()
+                .filter_map(|e| match e {
+                    ValueStreamEvent::BindVariable { variable_id, .. } => Some(*variable_id),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // A caller step, then a call that returns with nothing staged for it.
+        // y is staged after that return — the caller's gap — and then g(x).
+        let mut bodyless = ValueStreamBuilder::new();
+        bodyless.observe(&step(1));
+        bodyless.observe(&value(1)); // on the open caller step
+        bodyless.observe(&call(1));
+        bodyless.observe(&ret);
+        bodyless.observe(&value(2)); // y, staged after the return
+        bodyless.observe(&bind(20)); // staged before g, kept
+        bodyless.observe(&call(2)); // g
+        bodyless.observe(&value(3)); // x, g's argument variable
+        bodyless.observe(&bind(30)); // staged for g, dropped with x
+        bodyless.observe(&ret);
+        bodyless.observe(&value(4)); // staged after the return, kept
+        bodyless.observe(&step(2)); // L, the caller's next step
+        let records = bodyless.finish();
+        let caller = records.last().expect("the caller's step");
+        assert_eq!(
+            names(caller),
+            vec![2, 4],
+            "x must not be on L; y and a value staged after the return must be: {caller:?}"
+        );
+        assert_eq!(
+            binds(caller),
+            vec![20],
+            "a binding staged before the call stays; one staged for the body-less call does not: {caller:?}"
+        );
+
+        // Control: a body step still receives the argument, and y with it.
+        let mut body = ValueStreamBuilder::new();
+        body.observe(&step(1));
+        body.observe(&call(1));
+        body.observe(&ret);
+        body.observe(&value(2)); // y
+        body.observe(&call(2)); // g
+        body.observe(&value(3)); // x
+        body.observe(&step(12)); // g's body
+        body.observe(&ret);
+        body.observe(&step(2)); // caller's next step
+        let records = body.finish();
+        assert_eq!(
+            names(&records[records.len() - 2]),
+            vec![2, 3],
+            "a call that emits a step attaches x to that step"
+        );
+        assert!(
+            names(records.last().unwrap()).is_empty(),
+            "nothing was left staged for the caller's next step"
+        );
+
+        // Nested: h(z) inside g drops only z. g's own step still receives x.
+        let mut nested = ValueStreamBuilder::new();
+        nested.observe(&step(1));
+        nested.observe(&call(1));
+        nested.observe(&ret);
+        nested.observe(&value(2)); // y
+        nested.observe(&call(2)); // g
+        nested.observe(&value(3)); // x
+        nested.observe(&call(3)); // h
+        nested.observe(&value(5)); // z
+        nested.observe(&ret); // h, body-less
+        nested.observe(&step(12)); // g's body
+        nested.observe(&ret);
+        nested.observe(&step(2));
+        let records = nested.finish();
+        assert_eq!(
+            names(&records[records.len() - 2]),
+            vec![2, 3],
+            "h's return drops z and leaves x for g's step"
+        );
+        assert!(names(records.last().unwrap()).is_empty());
+
+        // Both body-less: neither x nor z reaches the caller's next step.
+        let mut both = ValueStreamBuilder::new();
+        both.observe(&step(1));
+        both.observe(&call(1));
+        both.observe(&ret);
+        both.observe(&value(2)); // y
+        both.observe(&call(2)); // g
+        both.observe(&value(3)); // x
+        both.observe(&call(3)); // h
+        both.observe(&value(5)); // z
+        both.observe(&ret);
+        both.observe(&ret);
+        both.observe(&step(2));
+        let records = both.finish();
+        assert_eq!(
+            names(records.last().unwrap()),
+            vec![2],
+            "a nested body-less call drops only its own values; y stays"
+        );
+    }
 }

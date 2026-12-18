@@ -241,6 +241,8 @@ pub(crate) unsafe fn free_buffer(buf: *mut u8) {
 #[cfg(test)]
 mod annotation_documents;
 #[cfg(test)]
+mod bodyless_call_args;
+#[cfg(test)]
 mod column_aware_recording;
 #[cfg(test)]
 mod container_lifecycle;

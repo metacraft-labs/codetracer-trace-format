@@ -1,7 +1,20 @@
 # Run all tests. The tests that compare this implementation with the Nim one
 # (and the genuine-producer entry gate) are in
 # codetracer-trace-format-conformance.
+#
+# `repro test` runs the build graph's `test` collection (repro.nim): the
+# workspace-root cargo test and the three python checks. The nimcache
+# environment check is not a graph edge yet: it runs `cargo check` with its
+# own TMPDIRs against the shared target/ and needs build.rs's nimble step
+# kept off the network, so it runs here, after `repro test`, until it is.
+# Without `repro` on PATH the recipe stops and says so; `just test-direct`
+# runs everything directly, as before.
 test:
+  @command -v repro >/dev/null 2>&1 || { echo "just test: 'repro' is not on PATH. This recipe runs the build graph in repro.nim; enter this repository's dev shell (nix develop) or install reprobuild. 'just test-direct' runs the tests directly." >&2; exit 127; }
+  repro test
+  bash codetracer_trace_writer_nim/tests/nimcache_environment.sh
+
+test-direct:
   cargo test --verbose
   bash codetracer_trace_writer_nim/tests/nimcache_environment.sh
   python3 -B tests/test_override_plugin_pin.py
@@ -41,8 +54,14 @@ lint:
 check-wasm32:
   CC_wasm32_unknown_unknown="${CC_wasm32_unknown_unknown:-clang}" cargo check -p codetracer_trace_reader --target wasm32-unknown-unknown
 
-# Build all crates
+# Build all crates, through the build graph's `default` collection (the
+# workspace build in repro.nim, as `cargo build`). Without `repro` on PATH
+# the recipe stops and says so; `just build-direct` runs cargo directly.
 build:
+  @command -v repro >/dev/null 2>&1 || { echo "just build: 'repro' is not on PATH. This recipe runs the build graph in repro.nim; enter this repository's dev shell (nix develop) or install reprobuild. 'just build-direct' runs the cargo build directly." >&2; exit 127; }
+  repro build
+
+build-direct:
   cargo build --verbose
 
 # Run all checks (lint + test)

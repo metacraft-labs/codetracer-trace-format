@@ -14,14 +14,16 @@ declaration and the claim behind it true:
 - `<crate>` is a member of the Cargo workspace;
 - `test` still runs a plain workspace-root `cargo test` (no `-p`, no
   `--exclude`), and the workspace has no `default-members`, so the subset
-  claim holds.
+  claim holds. Since `test` runs `repro test`, that cargo test is the build
+  graph's cargo test run edge in `repro.nim` (no package), and the direct
+  body lives on as `test-direct`.
 
 The audit reads comments the way this test does: a `# ci-test-audit:` line
 anywhere in the comment block directly above a recipe header applies to that
 recipe. The annotation is placed above the recipe's doc comment so that
 `just --list` keeps showing the human description.
 
-No mocks: this reads the real justfile and Cargo.toml.
+No mocks: this reads the real justfile, Cargo.toml and repro.nim.
 """
 import re
 import tomllib
@@ -31,6 +33,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 JUSTFILE = ROOT / "justfile"
 CARGO = ROOT / "Cargo.toml"
+GRAPH = ROOT / "repro.nim"
+TEST_RUN_EDGE = "codetracer-trace-format.cargo-test-run"
 HEADER = re.compile(r"^@?([\w-]+)\b[^:=\n]*:(?!=)")
 PER_CRATE = re.compile(r"^cargo test -p ([\w-]+)(?: --verbose)?$")
 COVERED_BY_TEST = re.compile(r"^#\s*ci-test-audit:\s*covered-by\s+test\s*$")
@@ -98,9 +102,18 @@ class PerCrateRecipesDeclared(unittest.TestCase):
             "default-members narrows a root `cargo test`; `covered-by test` "
             "would no longer hold for the per-crate recipes",
         )
+        # `just test` runs the graph, and the graph's cargo test run edge is
+        # the workspace-root cargo test: no package selected.
         body = self.recipes["test"][1]
-        cargo = [b for b in body if b.startswith("cargo test")]
-        self.assertEqual(len(cargo), 1, body)
+        self.assertIn("repro test", body, body)
+        graph = GRAPH.read_text()
+        at = graph.index('actionId = "' + TEST_RUN_EDGE + '"')
+        edge = graph[graph.rindex("cargo.test(", 0, at):graph.index(")", at)]
+        self.assertNotRegex(edge, r"\b(package|packages|exclude)\s*=", edge)
+        # The direct body, `test-direct`, still runs one root cargo test.
+        direct = self.recipes["test-direct"][1]
+        cargo = [b for b in direct if b.startswith("cargo test")]
+        self.assertEqual(len(cargo), 1, direct)
         self.assertNotRegex(cargo[0], r"(^|\s)(-p|--package|--exclude)\b")
 
 

@@ -24,4 +24,7 @@ jobs:
   conformance:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: metacraft-labs/codetracer-trace-format-conformance/.github/workflows/conformance.yml@agents
-    secrets: inherit
+    # The cache tokens are the only secrets the suite reads.
+    secrets:
+      ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
+      ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}

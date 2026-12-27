@@ -362,6 +362,11 @@ uint8_t *ct_reader_workdir(struct TraceReader *h, uintptr_t *out_len);
 uint8_t *ct_reader_step(struct TraceReader *h, uint64_t n, uintptr_t *out_len);
 
 /**
+ * A step whose value record carries a value event of a tag this library
+ * does not know is refused: the call returns NULL, and
+ * `trace_writer_last_error` names the record, the event, the tag and the
+ * trace's versions.
+ *
  * # Safety
  * `h` is NULL or a live reader; `out_len` is NULL or writable.
  */
@@ -479,12 +484,22 @@ int32_t ct_reader_supports_column_breakpoints(struct TraceReader *h);
 int32_t ct_reader_supports_column_motions(struct TraceReader *h);
 
 /**
+ * A step whose value record carries a value event of a tag this library
+ * does not know is refused: the call returns 0, and
+ * `trace_writer_last_error` names the record, the event, the tag and the
+ * trace's versions.
+ *
  * # Safety
  * `h` is NULL or a live reader.
  */
 uint64_t ct_reader_step_value_count(struct TraceReader *h, uint64_t n);
 
 /**
+ * A step whose value record carries a value event of a tag this library
+ * does not know is refused: the call returns 1, and
+ * `trace_writer_last_error` names the record, the event, the tag and the
+ * trace's versions.
+ *
  * # Safety
  * `h` is NULL or a live reader; the out pointers are NULL or writable.
  */

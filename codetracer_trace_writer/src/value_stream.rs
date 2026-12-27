@@ -43,8 +43,11 @@
 //! arrives. A call, a return, or an exec record that is not a step closes the
 //! open step, and events that arrive while none is open are staged for the
 //! next step; events still staged when the trace ends go to the last step
-//! (`trace-events.md` §"Recorder Integration — Staging Values"). Events before
-//! the very first `Step` belong to step 0.
+//! (`trace-events.md` §"Recorder Integration — Staging Values"). The exception
+//! is a call that returns without a step: the variable values staged since
+//! that call are dropped at the return, and the ones staged before it stay
+//! (§"A call that returns without a step"). Events before the very first
+//! `Step` belong to step 0.
 //!
 //! # Per-record wire format
 //!
@@ -480,6 +483,25 @@ pub struct ValueStreamBuilder {
     /// Bytes the next value-carrying event stores in place of its own CBOR
     /// encoding: a value a caller handed over already encoded.
     blob_override: Option<Vec<u8>>,
+    /// How many steps [`Self::on_step`] has opened. A call records this, and
+    /// its return compares it, to tell a body step from a call that emitted
+    /// none (`trace-events.md` §"A call that returns without a step").
+    step_count: u64,
+    /// One frame per `Call` not yet returned, innermost last. `start`'s
+    /// `<toplevel>` call is a `Call` too and is pushed; it emits the entry
+    /// step, so its return finds the count moved and drops nothing.
+    open_calls: Vec<OpenCall>,
+}
+
+/// What a `Call` captured after closing the open step: how many variable
+/// values `current` already staged, and how many steps had been emitted. A
+/// return that finds the step count unchanged drops the values after these.
+struct OpenCall {
+    /// Pairs in the leading `StepValues` event. Zero when that event is absent.
+    /// Several values share one event, so the event count alone cannot name
+    /// the values staged after the call.
+    step_values_len: usize,
+    entry_step: u64,
 }
 
 impl Default for ValueStreamBuilder {
@@ -498,6 +520,8 @@ impl ValueStreamBuilder {
             staging: false,
             last_step_record: None,
             blob_override: None,
+            step_count: 0,
+            open_calls: Vec::new(),
         }
     }
 
@@ -516,6 +540,7 @@ impl ValueStreamBuilder {
     /// values were staged while no step was open — make the staged values
     /// this step's.
     fn on_step(&mut self) {
+        self.step_count += 1;
         if self.staging {
             self.staging = false;
         } else if self.seen_step {
@@ -535,6 +560,30 @@ impl ValueStreamBuilder {
         if self.seen_step && !self.staging {
             self.records.push(std::mem::take(&mut self.current));
             self.staging = true;
+        }
+    }
+
+    /// Remember how much is staged, and the step count, once the caller's
+    /// step has been closed. Only events that arrive after this belong to
+    /// the callee.
+    fn on_call(&mut self) {
+        self.close_step();
+        self.open_calls.push(OpenCall {
+            step_values_len: staged_values(&self.current),
+            entry_step: self.step_count,
+        });
+    }
+
+    /// Close a pending body step, then drop the variable values this call
+    /// staged when it emitted no step. Values staged before the call stay, for
+    /// the next step.
+    fn on_return(&mut self) {
+        self.close_step();
+        let Some(frame) = self.open_calls.pop() else {
+            return;
+        };
+        if self.step_count == frame.entry_step {
+            restore_staged(&mut self.current, frame.step_values_len);
         }
     }
 
@@ -570,8 +619,10 @@ impl ValueStreamBuilder {
             }
             // A call or a return closes the open step: values that follow it
             // are staged for the next step (`trace-events.md` §"Recorder
-            // Integration — Staging Values").
-            TraceLowLevelEvent::Call(_) | TraceLowLevelEvent::Return(_) => self.close_step(),
+            // Integration — Staging Values"). A return of a call that emitted
+            // no step then drops what was staged since the call.
+            TraceLowLevelEvent::Call(_) => self.on_call(),
+            TraceLowLevelEvent::Return(_) => self.on_return(),
             TraceLowLevelEvent::Value(fv) => self.push_step_value(fv),
             TraceLowLevelEvent::BindVariable(BindVariableRecord { variable_id, place }) => {
                 self.current.events.push(ValueStreamEvent::BindVariable {
@@ -686,6 +737,30 @@ impl ValueStreamBuilder {
             self.records.push(self.current);
         }
         self.records
+    }
+}
+
+/// How many variable values `record` stages: the pairs in its leading
+/// `StepValues` event, zero when there is none.
+fn staged_values(record: &ValueRecordEntry) -> usize {
+    match record.events.first() {
+        Some(ValueStreamEvent::StepValues { values }) => values.len(),
+        _ => 0,
+    }
+}
+
+/// Drop the variable values `record` staged after the first `keep`. Values
+/// registered after the call share the one leading `StepValues` event with
+/// values registered before it, so that event's pairs are cut, and an empty
+/// event is removed. Other value-stream events (bindings, cells,
+/// assignments) describe places that outlive the call and stay, as in the
+/// Nim writer.
+fn restore_staged(record: &mut ValueRecordEntry, keep: usize) {
+    if let Some(ValueStreamEvent::StepValues { values }) = record.events.first_mut() {
+        values.truncate(keep);
+        if values.is_empty() {
+            record.events.remove(0);
+        }
     }
 }
 
@@ -920,5 +995,151 @@ mod tests {
     #[allow(non_snake_case)]
     fn CellValueEvent(place: Place, value: ValueRecord) -> TraceLowLevelEvent {
         TraceLowLevelEvent::CellValue(CellValueRecord { place, value })
+    }
+
+    /// `trace-events.md` §"A call that returns without a step" (spec commit
+    /// 910bc80). Values staged after `register_call` belong to the callee's
+    /// first step. When that step never comes, the return drops them. Values
+    /// staged before the call, or after the return, stay staged for the next
+    /// step. A nested body-less call drops only what it staged.
+    #[test]
+    fn a_call_that_returns_without_a_step_drops_what_it_staged() {
+        use codetracer_trace_types::{BindVariableRecord, CallRecord, FunctionId, Line, PathId, ReturnRecord, StepRecord};
+
+        let step = |l: i64| {
+            TraceLowLevelEvent::Step(StepRecord {
+                path_id: PathId(0),
+                line: Line(l),
+            })
+        };
+        let value = |id: usize| {
+            TraceLowLevelEvent::Value(FullValueRecord {
+                variable_id: VariableId(id),
+                value: int_value(id as i64),
+            })
+        };
+        let call = |id: usize| {
+            TraceLowLevelEvent::Call(CallRecord {
+                function_id: FunctionId(id),
+                args: vec![],
+            })
+        };
+        let ret = TraceLowLevelEvent::Return(ReturnRecord { return_value: int_value(0) });
+        let bind = |id: usize| {
+            TraceLowLevelEvent::BindVariable(BindVariableRecord {
+                variable_id: VariableId(id),
+                place: Place(id as i64),
+            })
+        };
+        let names = |rec: &ValueRecordEntry| -> Vec<u64> {
+            rec.events
+                .iter()
+                .flat_map(|e| match e {
+                    ValueStreamEvent::StepValues { values } => values.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                    _ => vec![],
+                })
+                .collect()
+        };
+        let binds = |rec: &ValueRecordEntry| -> Vec<u64> {
+            rec.events
+                .iter()
+                .filter_map(|e| match e {
+                    ValueStreamEvent::BindVariable { variable_id, .. } => Some(*variable_id),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // A caller step, then a call that returns with nothing staged for it.
+        // y is staged after that return — the caller's gap — and then g(x).
+        let mut bodyless = ValueStreamBuilder::new();
+        bodyless.observe(&step(1));
+        bodyless.observe(&value(1)); // on the open caller step
+        bodyless.observe(&call(1));
+        bodyless.observe(&ret);
+        bodyless.observe(&value(2)); // y, staged after the return
+        bodyless.observe(&bind(20)); // staged before g, kept
+        bodyless.observe(&call(2)); // g
+        bodyless.observe(&value(3)); // x, g's argument variable
+        bodyless.observe(&bind(30)); // staged for g, kept: not a variable value
+        bodyless.observe(&ret);
+        bodyless.observe(&value(4)); // staged after the return, kept
+        bodyless.observe(&step(2)); // L, the caller's next step
+        let records = bodyless.finish();
+        let caller = records.last().expect("the caller's step");
+        assert_eq!(
+            names(caller),
+            vec![2, 4],
+            "x must not be on L; y and a value staged after the return must be: {caller:?}"
+        );
+        assert_eq!(
+            binds(caller),
+            vec![20, 30],
+            "bindings are not variable values: both stay, as in the Nim writer: {caller:?}"
+        );
+
+        // Control: a body step still receives the argument, and y with it.
+        let mut body = ValueStreamBuilder::new();
+        body.observe(&step(1));
+        body.observe(&call(1));
+        body.observe(&ret);
+        body.observe(&value(2)); // y
+        body.observe(&call(2)); // g
+        body.observe(&value(3)); // x
+        body.observe(&step(12)); // g's body
+        body.observe(&ret);
+        body.observe(&step(2)); // caller's next step
+        let records = body.finish();
+        assert_eq!(
+            names(&records[records.len() - 2]),
+            vec![2, 3],
+            "a call that emits a step attaches x to that step"
+        );
+        assert!(
+            names(records.last().unwrap()).is_empty(),
+            "nothing was left staged for the caller's next step"
+        );
+
+        // Nested: h(z) inside g drops only z. g's own step still receives x.
+        let mut nested = ValueStreamBuilder::new();
+        nested.observe(&step(1));
+        nested.observe(&call(1));
+        nested.observe(&ret);
+        nested.observe(&value(2)); // y
+        nested.observe(&call(2)); // g
+        nested.observe(&value(3)); // x
+        nested.observe(&call(3)); // h
+        nested.observe(&value(5)); // z
+        nested.observe(&ret); // h, body-less
+        nested.observe(&step(12)); // g's body
+        nested.observe(&ret);
+        nested.observe(&step(2));
+        let records = nested.finish();
+        assert_eq!(
+            names(&records[records.len() - 2]),
+            vec![2, 3],
+            "h's return drops z and leaves x for g's step"
+        );
+        assert!(names(records.last().unwrap()).is_empty());
+
+        // Both body-less: neither x nor z reaches the caller's next step.
+        let mut both = ValueStreamBuilder::new();
+        both.observe(&step(1));
+        both.observe(&call(1));
+        both.observe(&ret);
+        both.observe(&value(2)); // y
+        both.observe(&call(2)); // g
+        both.observe(&value(3)); // x
+        both.observe(&call(3)); // h
+        both.observe(&value(5)); // z
+        both.observe(&ret);
+        both.observe(&ret);
+        both.observe(&step(2));
+        let records = both.finish();
+        assert_eq!(
+            names(records.last().unwrap()),
+            vec![2],
+            "a nested body-less call drops only its own values; y stays"
+        );
     }
 }

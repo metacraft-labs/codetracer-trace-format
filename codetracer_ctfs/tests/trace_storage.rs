@@ -11,7 +11,7 @@ use std::{
 use codetracer_ctfs::trace_storage::LogicalCtfsBlockReader;
 use codetracer_ctfs::trace_storage::{
     CodetracerCiSenderBackend, CodetracerCiSenderConfig, DataState, DirectStorageSenderBackend, DirectStorageTransport, EnterpriseLeaseChecker,
-    EnterpriseLeaseGrant, FinalizeState, HttpDirectStorageTransport, HttpEnterpriseLeaseChecker, LifecycleState, ManagedFinalizeRequest,
+    EnterpriseLeaseGrant, FinalizeState, HttpDirectStorageTransport, HttpEnterpriseLeaseChecker, LeaseBearer, LifecycleState, ManagedFinalizeRequest,
     ManagedTraceSender, ManagedUploadKind, ManagedUploadObject, ManagedUploadReceipt, MaterializedLanguage, PlacedObject, Placement, ReplayStart,
     ReplicationState, RetryState, SenderError, SenderHealth, ServiceIdentity, SharedSenderBackend, StorageMode, StorageServer, TraceSource,
     TraceStorageConfig, TraceStorageManifest, UploadState, TRACE_STORAGE_SCHEMA,
@@ -106,9 +106,9 @@ fn test_shared_manifest_models_all_trace_source_variants() {
         assert_eq!(manifest.lifecycle, LifecycleState::Finalized, "{label}");
 
         match (&manifest.source, label) {
-            (TraceSource::SingleCtfs { file }, "single") => assert_eq!(file.placement.pool, "ctfs-hot"),
-            (TraceSource::SplitCtfs { segments }, "split") => assert_eq!(segments.len(), 2),
-            (TraceSource::ShardedSplitCtfs { segments }, "sharded") => {
+            (TraceSource::SingleCtfs { file, .. }, "single") => assert_eq!(file.placement.pool, "ctfs-hot"),
+            (TraceSource::SplitCtfs { segments, .. }, "split") => assert_eq!(segments.len(), 2),
+            (TraceSource::ShardedSplitCtfs { segments, .. }, "sharded") => {
                 assert_eq!(segments[0].shards[0].replicas.len(), 2)
             }
             (TraceSource::MaterializedArtifact { language, artifact, .. }, "python") => {
@@ -126,6 +126,72 @@ fn test_shared_manifest_models_all_trace_source_variants() {
 
         let reparsed = TraceStorageManifest::from_json(&manifest.to_json_pretty().unwrap()).unwrap();
         assert_eq!(reparsed, manifest, "{label}");
+    }
+}
+
+/// A recording's file objects (`source.file_objects`): each a whole file its
+/// replay maps, named by the content hash `filemap.bin` records, at
+/// `cas/files/<2 hex>/<32 hex>`. The field is optional and additive for every
+/// kind, as in the Nim `TraceSource.fileObjects`: a manifest without it reads
+/// as having none and is written back without the key; one with it round-trips
+/// it; an entry not named by a digest is refused, because a reader writes each
+/// file object to that path beside the trace.
+#[test]
+fn test_manifest_carries_file_objects_named_by_their_digest() {
+    let digest = "0123456789abcdef0123456789abcdef";
+    assert_eq!(
+        codetracer_ctfs::trace_storage::file_object_relative_path(digest).unwrap(),
+        "cas/files/01/0123456789abcdef0123456789abcdef"
+    );
+    assert!(codetracer_ctfs::trace_storage::file_object_relative_path("0123456789ABCDEF0123456789ABCDEF").is_err());
+    assert_eq!(
+        codetracer_ctfs::trace_storage::file_object_digest(&format!("traces/t/r/slices/cas/files/01/{digest}")).as_deref(),
+        Some(digest)
+    );
+    assert_eq!(
+        codetracer_ctfs::trace_storage::file_object_digest(&format!("cas/files/02/{digest}")),
+        None
+    );
+    assert_eq!(
+        codetracer_ctfs::trace_storage::file_object_digest(&format!("cas/blobs/01/{digest}")),
+        None
+    );
+    assert_eq!(
+        codetracer_ctfs::trace_storage::direct_storage_file_object_key("tenant-a", "rec-1", digest).unwrap(),
+        format!("traces/tenant-a/rec-1/slices/cas/files/01/{digest}")
+    );
+    assert!(codetracer_ctfs::trace_storage::direct_storage_file_object_key("tenant/a", "rec-1", digest).is_err());
+
+    for name in [
+        "manifest.single_ctfs.json",
+        "manifest.split_ctfs.json",
+        "manifest.sharded_split_ctfs.json",
+        "manifest.python_materialized.json",
+    ] {
+        let without = TraceStorageManifest::from_json(&fixture(name)).unwrap();
+        assert!(without.source.file_objects().is_empty(), "{name}");
+        let written: serde_json::Value = serde_json::from_str(&without.to_json_pretty().unwrap()).unwrap();
+        assert!(written["source"].get("file_objects").is_none(), "{name}: an empty list is not written");
+
+        let mut value: serde_json::Value = serde_json::from_str(&fixture(name)).unwrap();
+        value["source"]["file_objects"] = json!([{
+            "object_id": format!("traces/tenant-a/rec/slices/cas/files/01/{digest}"),
+            "uri": format!("http://store-a/traces/tenant-a/rec/slices/cas/files/01/{digest}"),
+            "size_bytes": 4096,
+            "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "placement": { "pool": "ctfs-hot", "server_id": "store-a" },
+            "upload": "uploaded",
+            "data_state": "retained"
+        }]);
+        let with = TraceStorageManifest::from_json(&value.to_string()).unwrap();
+        assert_eq!(with.source.file_objects().len(), 1, "{name}");
+        assert_eq!(with.source.file_objects()[0].size_bytes, 4096);
+        let again = TraceStorageManifest::from_json(&with.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(again, with, "{name}: file objects round-trip");
+
+        value["source"]["file_objects"][0]["object_id"] = json!("traces/tenant-a/rec/slices/program");
+        let refused = TraceStorageManifest::from_json(&value.to_string()).unwrap_err();
+        assert!(refused.to_string().contains("cas/files/<2 hex>/<32 hex>"), "{name}: {refused}");
     }
 }
 
@@ -364,7 +430,7 @@ fn test_shared_manifest_roundtrips_upload_lifecycle_data_retry_and_finalize_stat
         assert_eq!(manifest.retry.last_error.as_deref(), last_error, "{label}");
         assert_eq!(manifest.finalize, expected_finalize, "{label}");
         match &manifest.source {
-            TraceSource::SingleCtfs { file } => {
+            TraceSource::SingleCtfs { file, .. } => {
                 assert_eq!(file.upload, expected_upload, "{label}");
                 assert_eq!(file.data_state, expected_data, "{label}");
             }
@@ -535,7 +601,7 @@ fn test_direct_storage_valid_enterprise_lease_allows_mcr_and_materialized_upload
 fn test_http_direct_storage_transport_uploads_bytes_and_reports_metadata() {
     let (lease_url, lease_server) = start_fake_lease_server(200);
     let (storage_base_url, storage_rx, storage_server) = start_fake_storage_node();
-    let (control_base_url, control_rx, control_plane) = start_fake_direct_finalize_control_plane(storage_base_url.clone());
+    let (control_base_url, control_rx, control_plane) = start_fake_direct_finalize_control_plane(storage_base_url.clone(), "test-token");
     std::env::set_var("CODETRACER_ENTERPRISE_LEASE_TOKEN", "test-token");
 
     let mut config = TraceStorageConfig::from_json(&fixture("storage_config.full.json")).unwrap();
@@ -584,6 +650,100 @@ fn test_http_direct_storage_transport_uploads_bytes_and_reports_metadata() {
     lease_server.join().unwrap();
     storage_server.join().unwrap();
     control_plane.join().unwrap();
+}
+
+/// The direct-storage finalize authenticates as the token that checked the
+/// lease out: it presents the bearer the grant carries, beside the lease ID.
+/// A lease ID names a lease but is not a credential, so the storage authority
+/// refuses a finalize without that token.
+#[test]
+fn test_http_direct_storage_finalize_presents_the_bearer_the_lease_was_checked_out_with() {
+    let (control_base_url, control_rx, control_plane) =
+        start_fake_direct_finalize_control_plane("http://store-a.invalid".to_string(), "bearer-of-the-checkout");
+    let mut transport = HttpDirectStorageTransport::new(control_base_url, "tenant-direct-http", Some("org-direct-http".to_string()));
+    let receipt = ManagedUploadReceipt {
+        object_key: "traces/tenant-direct-http/recording-http/slice_0000.ct".to_string(),
+        storage_pool_id: "ctfs-hot".to_string(),
+        storage_server_id: "store-a".to_string(),
+        storage_endpoint_uri: "http://store-a.invalid".to_string(),
+    };
+
+    transport
+        .report_direct_finalize(
+            &ManagedFinalizeRequest {
+                total_slices: 1,
+                total_events: 7,
+                manifest: direct_http_sharded_manifest(&receipt),
+                idempotency_key: "finalize-bearer".to_string(),
+            },
+            &EnterpriseLeaseGrant {
+                lease_id: "lease-m38".to_string(),
+                expires_at: "2026-05-07T12:00:00Z".to_string(),
+                bearer: LeaseBearer::new("bearer-of-the-checkout"),
+            },
+        )
+        .unwrap();
+
+    control_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    control_plane.join().unwrap();
+}
+
+/// A grant without a bearer cannot finalize, so the transport refuses it
+/// before sending anything rather than drawing a 401.
+#[test]
+fn test_http_direct_storage_finalize_refuses_a_grant_without_a_bearer() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut transport = HttpDirectStorageTransport::new(
+        format!("http://{}", listener.local_addr().unwrap()),
+        "tenant-direct-http",
+        Some("org-direct-http".to_string()),
+    );
+    let receipt = ManagedUploadReceipt {
+        object_key: "traces/tenant-direct-http/recording-http/slice_0000.ct".to_string(),
+        storage_pool_id: "ctfs-hot".to_string(),
+        storage_server_id: "store-a".to_string(),
+        storage_endpoint_uri: "http://store-a.invalid".to_string(),
+    };
+
+    let error = transport
+        .report_direct_finalize(
+            &ManagedFinalizeRequest {
+                total_slices: 1,
+                total_events: 7,
+                manifest: direct_http_sharded_manifest(&receipt),
+                idempotency_key: "finalize-no-bearer".to_string(),
+            },
+            &EnterpriseLeaseGrant {
+                lease_id: "lease-m38".to_string(),
+                expires_at: "2026-05-07T12:00:00Z".to_string(),
+                bearer: LeaseBearer::new(""),
+            },
+        )
+        .unwrap_err();
+
+    assert!(!error.retryable, "{}", error.message);
+    assert!(error.message.contains("bearer"), "{}", error.message);
+    assert!(listener.accept().is_err(), "nothing was sent to the control plane");
+}
+
+/// The checkout keeps the bearer it presented for the finalize, and a grant's
+/// `Debug` form, which errors and logs may print, never shows it.
+#[test]
+fn test_enterprise_lease_checkout_keeps_its_bearer_out_of_debug_output() {
+    let (lease_url, server) = start_fake_lease_server(200);
+    std::env::set_var("CODETRACER_ENTERPRISE_LEASE_TOKEN", "test-token");
+    let mut config = TraceStorageConfig::from_json(&fixture("storage_config.full.json")).unwrap();
+    let mut lease = config.enterprise_lease.take().unwrap();
+    lease.endpoint_url = lease_url;
+
+    let grant = HttpEnterpriseLeaseChecker::new().checkout(&lease).unwrap();
+    server.join().unwrap();
+
+    assert_eq!(grant.bearer.expose(), "test-token");
+    let debug = format!("{grant:?}");
+    assert!(debug.contains("lease-m38"), "{debug}");
+    assert!(!debug.contains("test-token"), "the bearer leaked into {debug}");
 }
 
 /// Lease protocol v2 (the security model's §5.4): every checkout carries the
@@ -707,7 +867,13 @@ fn start_fake_storage_node() -> (String, mpsc::Receiver<Vec<u8>>, thread::JoinHa
     (url, rx, handle)
 }
 
-fn start_fake_direct_finalize_control_plane(expected_storage_endpoint_uri: String) -> (String, mpsc::Receiver<String>, thread::JoinHandle<()>) {
+/// The trace-storage service's direct-storage finalize route. It accepts the
+/// lease only from the token that checked it out, so the finalize must
+/// present `expected_bearer` beside the lease ID.
+fn start_fake_direct_finalize_control_plane(
+    expected_storage_endpoint_uri: String,
+    expected_bearer: &'static str,
+) -> (String, mpsc::Receiver<String>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (tx, rx) = mpsc::channel();
@@ -716,6 +882,12 @@ fn start_fake_direct_finalize_control_plane(expected_storage_endpoint_uri: Strin
         let (request_text, body) = read_http_request(&mut stream);
         assert!(request_text.contains("POST /api/v1/direct-storage/traces/recording-http/finalize"));
         assert!(request_text.contains("X-CodeTracer-Enterprise-Lease-Id: lease-m38"));
+        assert!(
+            request_text
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case(&format!("authorization: Bearer {expected_bearer}"))),
+            "the finalize must present the bearer that checked the lease out: {request_text}"
+        );
         let body_text = String::from_utf8(body).unwrap();
         let value: serde_json::Value = serde_json::from_str(&body_text).unwrap();
         let replica = &value["recordingManifest"]["shardedMcrSegments"][0]["shards"][0]["replicas"][0];
@@ -807,6 +979,7 @@ fn direct_http_sharded_manifest(receipt: &ManagedUploadReceipt) -> TraceStorageM
                     }],
                 }],
             }],
+            file_objects: Vec::new(),
         },
         lifecycle: LifecycleState::Finalized,
         retry: RetryState {
@@ -933,6 +1106,7 @@ fn test_shared_sender_uploads_complete_materialized_artifact_set_before_finalize
                 geid: Some(1),
                 timestamp_unix_nanos: Some(2),
             },
+            file_objects: Vec::new(),
         },
         lifecycle: LifecycleState::Finalized,
         retry: RetryState {
@@ -1041,7 +1215,10 @@ fn sharded_manifest(recording_id: &str, segment_count: u32) -> TraceStorageManif
             tenant_id: "tenant-a".to_string(),
             organization_id: None,
         },
-        source: TraceSource::ShardedSplitCtfs { segments },
+        source: TraceSource::ShardedSplitCtfs {
+            segments,
+            file_objects: Vec::new(),
+        },
         lifecycle: LifecycleState::Finalized,
         retry: RetryState {
             attempt: 0,
@@ -1102,7 +1279,7 @@ fn test_codetracer_ci_backend_refuses_complete_finalize_without_complete_mcr_sli
     assert!(error.message.contains("exactly one slice"));
 
     let mut split_manifest = TraceStorageManifest::from_json(&fixture("manifest.split_ctfs.json")).unwrap();
-    let TraceSource::SplitCtfs { segments } = &mut split_manifest.source else {
+    let TraceSource::SplitCtfs { segments, .. } = &mut split_manifest.source else {
         panic!("fixture should be split_ctfs");
     };
     segments.pop();
@@ -1117,7 +1294,7 @@ fn test_codetracer_ci_backend_refuses_complete_finalize_without_complete_mcr_sli
     assert!(error.message.contains("expected 2 slices, got 1"));
 
     let mut missing_hash_manifest = TraceStorageManifest::from_json(&fixture("manifest.split_ctfs.json")).unwrap();
-    let TraceSource::SplitCtfs { segments } = &mut missing_hash_manifest.source else {
+    let TraceSource::SplitCtfs { segments, .. } = &mut missing_hash_manifest.source else {
         panic!("fixture should be split_ctfs");
     };
     segments[0].file.sha256.clear();

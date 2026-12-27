@@ -13,7 +13,11 @@
 //! (another step, a call, a return, a thread event, an exception, a reload, a
 //! crossing, or the close). Values and value-stream events registered while no
 //! step is held are held too, and join the next step written; at the close,
-//! the last one.
+//! the last one. The exception is a call that returns without a step: the
+//! return drops the variable values held since `trace_writer_register_call`
+//! (`trace-events.md` §"A call that returns without a step"). What was held
+//! before that call, and what is held after the return, still joins the next
+//! step. The call record keeps the arguments.
 
 use std::collections::HashMap;
 use std::os::raw::c_char;
@@ -40,6 +44,18 @@ pub const CT_TW_INVALID_PATH_ID: u64 = u64::MAX;
 
 /// `FFI_TRACE_FORMAT_BINARY`, the only format: the split-stream container.
 const FORMAT_BINARY: i32 = 2;
+
+/// Taken by `trace_writer_register_call` once the caller's step has been
+/// flushed: how many items are held, and how many steps have been written.
+/// A return that finds the step count unchanged drops the variable values
+/// held after `value_base` — the callee's argument variables, and any other
+/// variable value staged while the callee had no step. Items before
+/// `value_base` were staged in the caller's gap and are kept, and so are
+/// value-stream events, as in the Nim writer.
+struct CallArgStaging {
+    value_base: usize,
+    entry_step: u64,
+}
 
 /// A value or value-stream event waiting for the step it belongs to.
 enum Held {
@@ -71,8 +87,17 @@ pub struct TraceWriterHandle {
     pending_step: Option<(PathId, i64, i64)>,
     held: Vec<Held>,
     call_args: Vec<(u64, Vec<u8>)>,
-    /// Calls opened and not yet returned.
+    /// Calls opened and not yet returned. `trace_writer_start`'s `<toplevel>`
+    /// call counts here and is not pushed onto [`Self::call_arg_staging`]: it
+    /// stages no argument values.
     open_calls: u64,
+    /// One frame per call opened through `trace_writer_register_call`,
+    /// innermost last. A return pops the frame and, when the call emitted no
+    /// step, drops the variable values held after `value_base`.
+    call_arg_staging: Vec<CallArgStaging>,
+    /// Steps actually written. Compared with a call's `entry_step` to see
+    /// whether the callee emitted a step. A refused step does not count.
+    steps_emitted: u64,
     function_ids: HashMap<String, usize>,
     type_ids: HashMap<(i32, String), usize>,
     /// One more than the highest type id handed out.
@@ -188,6 +213,7 @@ fn flush_pending_step(h: &mut TraceWriterHandle) -> Result<(), ()> {
         return Err(());
     }
     h.pending_step = None;
+    h.steps_emitted += 1;
     let held = std::mem::take(&mut h.held);
     emit_held(w, held);
     Ok(())
@@ -345,6 +371,8 @@ pub unsafe extern "C" fn trace_writer_new(program: *const c_char, format: i32) -
             held: Vec::new(),
             call_args: Vec::new(),
             open_calls: 0,
+            call_arg_staging: Vec::new(),
+            steps_emitted: 0,
             function_ids: HashMap::new(),
             type_ids: HashMap::new(),
             type_count: 0,
@@ -1395,6 +1423,10 @@ pub unsafe extern "C" fn trace_writer_register_delta_column(handle: *mut TraceWr
         emit_held(w, held);
         if let Err(e) = w.register_column_step(column_delta) {
             set_error(&e);
+        } else {
+            // A column step is a step. Values staged after it belong to the
+            // caller's next step, not to a callee that already emitted one.
+            h.steps_emitted += 1;
         }
     })
 }
@@ -1498,10 +1530,50 @@ pub unsafe extern "C" fn trace_writer_register_call(handle: *mut TraceWriterHand
             return;
         }
         let _ = flush_pending_step(h);
+        // Whatever is still held was staged in the caller's gap — a binding
+        // such as `y` in `y = f()`, which arrives after `f`'s return — and
+        // keeps the gap rule whether or not this callee emits a step. Only
+        // what is held from here on belongs to the callee.
+        let frame = CallArgStaging {
+            value_base: h.held.len(),
+            entry_step: h.steps_emitted,
+        };
         let args = std::mem::take(&mut h.call_args);
         h.ctfs.as_mut().expect("checked above").register_call_cbor(FunctionId(function_id), args);
         h.open_calls += 1;
+        h.call_arg_staging.push(frame);
     })
+}
+
+/// Flush a pending body step, close one call, and drop what that call staged
+/// when it emitted no step.
+///
+/// A step the writer refuses is not a step: its values stay held, and this
+/// does not drop them (`wrote` is false). `trace_writer_start`'s `<toplevel>`
+/// call has no frame, so returning from it only flushes.
+fn finish_call(h: &mut TraceWriterHandle) -> bool {
+    let wrote = flush_pending_step(h).is_ok();
+    if h.open_calls == 0 {
+        set_notice("register_return: call stack underflow: a return with no call open");
+        return false;
+    }
+    h.open_calls -= 1;
+    if let Some(frame) = h.call_arg_staging.pop()
+        && wrote
+        && h.steps_emitted == frame.entry_step
+        && h.held.len() > frame.value_base
+    {
+        // Only variable values are the callee's frame. A value-stream event
+        // the callee staged (a binding, a cell, an assignment) describes
+        // places that outlive the call, and the Nim writer keeps it too.
+        let mut index = 0;
+        h.held.retain(|item| {
+            let keep = index < frame.value_base || matches!(item, Held::Event(..));
+            index += 1;
+            keep
+        });
+    }
+    true
 }
 
 /// A return with an encoded value (empty: no value), or a notice when no
@@ -1511,12 +1583,9 @@ fn register_return_bytes(h: &mut TraceWriterHandle, value: Vec<u8>) {
         set_error("register_return: writer is not ready");
         return;
     }
-    let _ = flush_pending_step(h);
-    if h.open_calls == 0 {
-        set_notice("register_return: call stack underflow: a return with no call open");
+    if !finish_call(h) {
         return;
     }
-    h.open_calls -= 1;
     h.ctfs.as_mut().expect("checked above").register_return_cbor_value(value);
 }
 
@@ -2223,12 +2292,9 @@ pub unsafe extern "C" fn trace_writer_register_return_exception(handle: *mut Tra
             return;
         }
         let exception = unsafe { bytes(exception_cbor, exception_len) }.to_vec();
-        let _ = flush_pending_step(h);
-        if h.open_calls == 0 {
-            set_notice("register_return: call stack underflow: a return with no call open");
+        if !finish_call(h) {
             return;
         }
-        h.open_calls -= 1;
         if let Err(e) = h.ctfs.as_mut().expect("checked above").register_return_exception_cbor(exception) {
             set_error(&e);
         }

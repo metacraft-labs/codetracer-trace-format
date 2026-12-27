@@ -259,6 +259,12 @@ impl CtfsWriter {
         ext_header.write_to(&mut writer)?;
 
         let entries_offset = (HEADER_SIZE + EXTENDED_HEADER_SIZE) as u64;
+        // A declared `0` is the auto-filled remainder of block 0
+        // (`ctfs-container.md` §1, "Auto-fill"): the writer may fill that many
+        // slots, as `open_append` does. The header still declares `0`, and
+        // the padding below lays the slots out, an empty slot being 24 zero
+        // bytes.
+        let root_entries = ext_header.root_entries(HEADER_SIZE + EXTENDED_HEADER_SIZE);
 
         // Write empty file entries
         let empty = FileEntry::empty();
@@ -278,7 +284,7 @@ impl CtfsWriter {
         Ok(CtfsWriter {
             writer,
             block_size,
-            max_root_entries,
+            max_root_entries: root_entries,
             allocator: BlockAllocator::new(),
             files: Vec::new(),
             entries_offset,

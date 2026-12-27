@@ -2475,9 +2475,17 @@ impl TraceWriter for CtfsTraceWriter {
     fn begin_writing_trace_events(&mut self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         self.ct_path = None;
         let writer = match self.output {
-            // Create .ct file at path (replace any existing extension)
+            // Create .ct file at path (replace any existing extension). A path
+            // already named `.ct` (the C ABI's `<dir>/<program stem>.ct` for a
+            // program with no file stem) is kept: `with_extension` reads that
+            // name as a dotfile with no extension and would append a second
+            // `.ct`.
             CtfsOutput::File => {
-                let ct_path = path.with_extension("ct");
+                let ct_path = if path.file_name().is_some_and(|name| name == ".ct") {
+                    path.to_path_buf()
+                } else {
+                    path.with_extension("ct")
+                };
                 let writer = CtfsWriter::create(&ct_path, 4096, 31)?;
                 self.ct_path = Some(ct_path);
                 writer

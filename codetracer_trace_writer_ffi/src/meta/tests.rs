@@ -105,3 +105,63 @@ fn preflight_checks_existing_and_new_names_together() {
     let reader = codetracer_ctfs::CtfsReader::from_bytes(std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(reader.list_files(), TABLES.map(str::to_string));
 }
+
+fn last_error() -> String {
+    unsafe { std::ffi::CStr::from_ptr(crate::trace_writer_last_error()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[test]
+fn a_block_size_of_zero_creates_the_default_4096() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (asked, want) in [(0, 4096), (2048, 2048)] {
+        let path = tmp.path().join(format!("block_{asked}.ct"));
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { ct_container_create(c_path.as_ptr(), asked) }, 0, "{}", last_error());
+        let reader = codetracer_ctfs::CtfsReader::open(&path).unwrap();
+        assert_eq!(reader.block_size(), want, "block size {asked}");
+        assert!(reader.list_files().is_empty());
+    }
+}
+
+#[test]
+fn an_empty_batch_appends_nothing_and_needs_no_arrays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("empty_batch.ct");
+    create(&path);
+    let before = std::fs::read(&path).unwrap();
+    let c_path = CString::new(path.to_str().unwrap()).unwrap();
+    let rc = unsafe { ct_container_append_files(c_path.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0) };
+    assert_eq!(rc, 0, "{}", last_error());
+    assert!(std::fs::read(&path).unwrap() == before, "an empty batch changed the container");
+}
+
+#[test]
+fn a_name_twice_in_one_batch_is_refused_and_appends_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("twice.ct");
+    create(&path);
+    let before = std::fs::read(&path).unwrap();
+    assert_ne!(append(&path, &["dup.dat", "dup.dat"]), 0);
+    assert!(last_error().contains("dup.dat appears twice in one batch"), "{}", last_error());
+    assert!(std::fs::read(&path).unwrap() == before, "a refused batch changed the container");
+}
+
+#[test]
+fn a_name_the_container_already_holds_is_refused_and_appends_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("held.ct");
+    create(&path);
+    assert_eq!(append(&path, &["keep.dat"]), 0, "{}", last_error());
+    let before = std::fs::read(&path).unwrap();
+    assert_ne!(append(&path, &["new.dat", "keep.dat"]), 0);
+    assert!(
+        last_error().contains("already contains an internal file named keep.dat"),
+        "{}",
+        last_error()
+    );
+    assert!(std::fs::read(&path).unwrap() == before, "a refused batch changed the container");
+    let reader = codetracer_ctfs::CtfsReader::from_bytes(before).unwrap();
+    assert_eq!(reader.list_files(), ["keep.dat"]);
+}

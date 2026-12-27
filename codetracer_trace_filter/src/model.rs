@@ -45,6 +45,22 @@ impl ValueAction {
             _ => None,
         }
     }
+
+    /// The stricter of two actions: `Allow` < `Redact` < `Drop`.
+    pub fn stricter(self, other: ValueAction) -> ValueAction {
+        fn rank(action: ValueAction) -> u8 {
+            match action {
+                ValueAction::Allow => 0,
+                ValueAction::Redact => 1,
+                ValueAction::Drop => 2,
+            }
+        }
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
 }
 
 /// IO streams that can be captured in addition to scope/value rules.

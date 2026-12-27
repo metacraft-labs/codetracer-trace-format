@@ -37,7 +37,22 @@ env:
   CARGO_BUILD_JOBS: "4"
 
 jobs:
+  # The Linux arm64 leg runs on the runner this job chooses: GitHub's hosted
+  # ubuntu-24.04-arm for a public repository, our own arm64 runners otherwise.
+  choose-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: ubuntu-24.04-arm
+      fallback: '["self-hosted","linux","arm64"]'
+
   reprobuild:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: choose-linux-arm64
+    permissions:
+      contents: read
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
     strategy:
       fail-fast: false
@@ -48,42 +63,24 @@ jobs:
             runner: [self-hosted, linux, x64, ephemeral, incus]
           - os: linux
             arch: arm64
-            runner: eph-linux-arm64
+            # no `runner`: choose-linux-arm64 names it
           - os: macos
             arch: arm64
-            runner: eph-macos-arm64
+            # A persistent Mac, not an ephemeral one.
+            runner: [self-hosted, macos, arm64]
           - os: windows
             arch: x64
             runner: eph-win-x64
           - os: windows
             arch: arm64
             runner: eph-win-arm64
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner || fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
     steps:
       - uses: actions/checkout@v4
-
-      # Mint a GitHub App installation token via the CI Token Provider
-      # app so the reprobuild flake/sibling steps can clone private
-      # metacraft-labs repos (codetracer-native-recorder, runquota,
-      # repo-workspaces, etc.).  GitHub free plan restricts org-level
-      # secrets with visibility ALL from being readable in private repos,
-      # so we mint per-run tokens from the app secrets stored at repo
-      # level (CI_TOKEN_PROVIDER_APP_ID + CI_TOKEN_PROVIDER_PRIVATE_KEY).
-      # Minted before the sibling clones so the workspace-lock manifest
-      # checkout (private metacraft-manifests) can authenticate.
-      - name: Mint installation token for cross-repo sibling clones
-        id: ci_token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
 
       - name: Install Nix for the declared platform shell
         if: runner.os != 'Windows'
         uses: metacraft-labs/metacraft-github-actions/setup-nix@dev
-        with:
-          gh-token: ${{ steps.ci_token.outputs.token }}
 
       - name: Expose the declared non-SIP shell
         if: runner.os != 'Windows'
@@ -125,11 +122,9 @@ jobs:
           # `pins/reprobuild.json` in metacraft-labs/metacraft-github-actions,
           # with the companion revisions that pinned revision locks. Windows
           # ARM64 runs it as x64 under emulation.
-          gh-token: ${{ steps.ci_token.outputs.token }}
-          # The source build of repro can outlast the hour the minted token
-          # lives; the broker re-mints the Nix credential before it expires.
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          # The job's own token, which can only read: everything the job reads
+          # is public, and this token lasts as long as the job.
+          gh-token: ${{ github.token }}
 
       - name: Capture public SDK build resource outcome
         continue-on-error: true

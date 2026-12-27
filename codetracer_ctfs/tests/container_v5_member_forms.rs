@@ -241,6 +241,17 @@ fn both_refuse(path: &Path) -> [String; 2] {
     [a.to_string(), b.to_string()]
 }
 
+/// A refusal names the version it found and exactly `accepted`, the versions
+/// that path reads, in the order the check was given them. `accepted` is the
+/// list as `Display` prints it (`"version 5"`, `"version 5 and version 6"`).
+fn assert_version_refusal(msg: &str, found: u8, accepted: &str) {
+    let needle = format!("unsupported CTFS container version {found}: this reader reads {accepted},");
+    assert!(
+        msg.starts_with(&needle),
+        "the refusal names version {found} and exactly {accepted}: {msg}"
+    );
+}
+
 /// Version 6 is read by `CtfsReader` (`compact_profile.rs`), and not by the
 /// concurrent reader or the appending writer, which work on containers being
 /// written, and every writer writes version 5.
@@ -258,7 +269,7 @@ fn readers_refuse_every_version_but_5_by_name() {
             .to_string(),
         CtfsWriter::open_append(&p).err().expect("open_append must refuse").to_string(),
     ] {
-        assert!(msg.contains("version 6") && msg.contains('5'), "{msg}");
+        assert_version_refusal(&msg, 6, "version 5");
     }
     // A version-5 body under a version-6 stamp is not a version-6 container:
     // its byte 16 is read as the profile, and refused by value.
@@ -268,19 +279,42 @@ fn readers_refuse_every_version_but_5_by_name() {
         let mut old = c.clone();
         old[5] = v;
         std::fs::write(&p, &old).unwrap();
-        for msg in [
-            CtfsReader::open(&p).err().expect("CtfsReader must refuse").to_string(),
-            ConcurrentCtfsReader::open(&p)
-                .err()
-                .expect("ConcurrentCtfsReader must refuse")
-                .to_string(),
-            CtfsWriter::open_append(&p).err().expect("open_append must refuse").to_string(),
-        ] {
-            assert!(
-                msg.contains(&format!("version {v}")) && msg.contains('5'),
-                "the refusal names the version found ({v}) and the one read (5): {msg}"
-            );
-        }
+        let reader = CtfsReader::open(&p).err().expect("CtfsReader must refuse").to_string();
+        let concurrent = ConcurrentCtfsReader::open(&p)
+            .err()
+            .expect("ConcurrentCtfsReader must refuse")
+            .to_string();
+        let append = CtfsWriter::open_append(&p).err().expect("open_append must refuse").to_string();
+        // `CtfsReader` reads version 5 and version 6. The concurrent reader
+        // and `open_append` go through `Header::read_from`, which reads version 5 only.
+        assert_version_refusal(&reader, v, "version 5 and version 6");
+        assert_version_refusal(&concurrent, v, "version 5");
+        assert_version_refusal(&append, v, "version 5");
+    }
+}
+
+/// An empty container whose version byte is 6 is a version-6 full container
+/// `CtfsReader` opens (the first entry is zero, so the version-6 tail is a
+/// full profile). The paths that call `Header::read_from` still refuse it,
+/// and the refusal names version 5 only.
+#[test]
+fn version_6_is_refused_naming_only_the_versions_that_path_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = tmp(dir.path(), "v6.ct");
+    CtfsWriter::create(&p, 4096, 31).unwrap().close().unwrap();
+    let mut bytes = std::fs::read(&p).unwrap();
+    bytes[5] = 6;
+    std::fs::write(&p, &bytes).unwrap();
+
+    CtfsReader::open(&p).expect("CtfsReader reads version 6");
+    for msg in [
+        ConcurrentCtfsReader::open(&p)
+            .err()
+            .expect("ConcurrentCtfsReader must refuse")
+            .to_string(),
+        CtfsWriter::open_append(&p).err().expect("open_append must refuse").to_string(),
+    ] {
+        assert_version_refusal(&msg, 6, "version 5");
     }
 }
 

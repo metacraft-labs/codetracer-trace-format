@@ -167,8 +167,10 @@ pub fn resolve_defaults(
     current_exec: Option<ExecDirective>,
     current_value_action: Option<ValueAction>,
 ) -> FilterResult<ResolvedDefaults> {
-    let exec = parse_default_exec(&scope.default_exec, path, current_exec)?;
-    let value_action = parse_default_value_action(&scope.default_value_action, path, current_value_action)?;
+    // An omitted default is read as `"inherit"`: a later filter keeps the
+    // composed one, and the first filter, which has none to keep, is refused.
+    let exec = parse_default_exec(scope.default_exec.as_deref().unwrap_or("inherit"), path, current_exec)?;
+    let value_action = parse_default_value_action(scope.default_value_action.as_deref().unwrap_or("inherit"), path, current_value_action)?;
     Ok(ResolvedDefaults { exec, value_action })
 }
 
@@ -298,15 +300,12 @@ pub fn parse_rules(raw_rules: &[RawScopeRule], path: &Path, project_root: &Path,
 pub fn normalize_scope_selector(selector: Selector, project_root: &Path, location: &str) -> FilterResult<Selector> {
     match selector.kind() {
         SelectorKind::File => {
+            // Everything after the second colon is the pattern (spec § 4), so a
+            // leading `glob:` here is part of the path, not a match type.
             let pattern = selector.pattern();
-            if let Some(glob_pattern) = pattern.strip_prefix("glob:") {
-                let normalized = normalize_glob_pattern(glob_pattern, project_root)?;
-                rebuild_selector(selector.kind(), selector.match_type(), &normalized)
-            } else {
-                let path = Path::new(pattern);
-                let normalized = normalize_file_selector(path, project_root, pattern, location)?;
-                rebuild_selector(selector.kind(), selector.match_type(), &normalized)
-            }
+            let path = Path::new(pattern);
+            let normalized = normalize_file_selector(path, project_root, pattern, location)?;
+            rebuild_selector(selector.kind(), selector.match_type(), &normalized)
         }
         _ => Ok(selector),
     }
@@ -329,6 +328,17 @@ pub fn normalize_file_selector(path: &Path, project_root: &Path, pattern: &str, 
     };
 
     let normalized = normalize_components(&path, pattern, location)?;
+    // An empty project root (an inline filter has one, and so does a filter
+    // named by a bare file name) is a prefix of every path, so stripping it
+    // leaves an absolute selector rooted. Keep the root: the classifier gives
+    // a file outside every project only its absolute path, in this same form.
+    if project_root.as_os_str().is_empty() && path.has_root() && !normalized.as_os_str().is_empty() {
+        let root: PathBuf = path
+            .components()
+            .take_while(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
+            .collect();
+        return Ok(crate::engine::normalise_to_posix(&root.join(&normalized)).unwrap_or_default());
+    }
     Ok(pathbuf_to_posix(&normalized))
 }
 
@@ -356,6 +366,11 @@ pub fn normalize_glob_pattern(pattern: &str, project_root: &Path) -> FilterResul
     }
 
     let trimmed = replaced.trim_start_matches('/');
+    // An empty project root cannot make an absolute pattern relative: keep it
+    // absolute, as for `normalize_file_selector`.
+    if project_root.as_os_str().is_empty() && trimmed.len() < replaced.len() && !trimmed.is_empty() {
+        return Ok(format!("/{trimmed}"));
+    }
     let root = pathbuf_to_posix(project_root);
     if root.is_empty() {
         return Ok(trimmed.to_string());
@@ -415,8 +430,13 @@ pub struct RawIo {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawScope {
-    pub default_exec: String,
-    pub default_value_action: String,
+    /// Omitted in a filter after the first, it keeps the composed default,
+    /// as `"inherit"` does (spec § 4 "Evaluation order" step 1).
+    #[serde(default)]
+    pub default_exec: Option<String>,
+    /// As `default_exec`.
+    #[serde(default)]
+    pub default_value_action: Option<String>,
     #[serde(default)]
     pub rules: Option<Vec<RawScopeRule>>,
 }
@@ -455,6 +475,10 @@ const VALUE_SELECTOR_KINDS: [SelectorKind; 5] = [
 
 fn rebuild_selector(kind: SelectorKind, match_type: MatchType, pattern: &str) -> FilterResult<Selector> {
     let raw = match match_type {
+        // The default match type may be left out only while the pattern
+        // holds no colon: rebuilt as `file:glob:x.py`, the pattern
+        // `glob:x.py` would parse as match type `glob` and pattern `x.py`.
+        MatchType::Glob if pattern.contains(':') => format!("{}:glob:{}", kind.token(), pattern),
         MatchType::Glob => format!("{}:{}", kind.token(), pattern),
         MatchType::Regex => format!("{}:regex:{}", kind.token(), pattern),
         MatchType::Literal => format!("{}:literal:{}", kind.token(), pattern),

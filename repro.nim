@@ -57,6 +57,7 @@ import repro_dsl_stdlib/foreign_env
 ## run with "typed tool provisioning is required for uses declarations".
 
 import repro_project_dsl
+import repro_dsl_stdlib/packages/sh
 import std/[os, strutils]
 when defined(linux) or defined(macosx):
   import trace_nim_ffi_contribution
@@ -106,6 +107,8 @@ package codetracer_trace_format:
     when not defined(windows):
       # The durability and failed-flush tests spawn ``sh``.
       "sh"
+      # The Nim FFI step check runs that workflow step's script under bash.
+      "bash"
 
     # Cap'n Proto schema compiler — ``codetracer_trace_format_capnp``'s
     # build.rs runs ``capnpc`` over ``src/trace.capnp``.
@@ -236,7 +239,36 @@ package codetracer_trace_format:
       # The durability and failed-flush tests spawn ``sh``.
       appendRegisteredActionToolIdentityRefs(testsRun.action.id, ["sh"])
 
-    discard collect("test", @[testsRun.action])
+    # The repository's python checks, as `just test` runs them after
+    # `cargo test`. Each reads only checked-in files and needs no network
+    # (they are stdlib python; the FFI check stubs nix, nimble and nim).
+    let overridePluginPin = shell(
+      command = "python3 -B tests/test_override_plugin_pin.py",
+      actionId = "codetracer-trace-format.check-override-plugin-pin",
+      extraInputs = @["tests/test_override_plugin_pin.py",
+                      "ci/cross-reader-profiles.nix"])
+    let perCrateRecipes = shell(
+      command = "python3 -B tests/test_per_crate_recipes_declared.py",
+      actionId = "codetracer-trace-format.check-per-crate-recipes",
+      extraInputs = @["tests/test_per_crate_recipes_declared.py",
+                      "justfile", "Cargo.toml", "repro.nim"])
+    var testActions = @[testsRun.action, overridePluginPin, perCrateRecipes]
+    appendRegisteredActionToolIdentityRefs(overridePluginPin.id, ["python3"])
+    appendRegisteredActionToolIdentityRefs(perCrateRecipes.id, ["python3"])
+    when defined(linux):
+      # Linux only (it skips elsewhere): it runs the "Build Nim trace writer
+      # static library" step of .github/workflows/rust.yml against a real
+      # gcc or clang, with /nix/store present and nix, nimble and nim stubbed.
+      let nimFfiStepEnv = shell(
+        command = "python3 -B tests/test_nim_ffi_step_include_environment.py",
+        actionId = "codetracer-trace-format.check-nim-ffi-step-environment",
+        extraInputs = @["tests/test_nim_ffi_step_include_environment.py",
+                        ".github/workflows/rust.yml"])
+      appendRegisteredActionToolIdentityRefs(nimFfiStepEnv.id,
+        ["python3", "bash", "traceformat_native_clang", "traceformat_native_gcc"])
+      testActions.add(nimFfiStepEnv)
+
+    discard collect("test", testActions)
 
 when defined(linux):
   package traceformat_native_clang:

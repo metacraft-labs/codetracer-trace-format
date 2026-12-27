@@ -121,7 +121,12 @@ pub unsafe extern "C" fn ctf_classifier_free(classifier: *mut Classifier) {
 /// [`ctf_resolution_free`]) and returns 0. On failure returns non-zero
 /// and leaves `*out_resolution` NULL.
 ///
-/// `qualname` and `module_hint` may be NULL.
+/// `qualname` and `module_hint` may be NULL. A NULL (or empty or
+/// whitespace-only) `module_hint` leaves the scope's package unknown,
+/// unless one is derived from its path, and `obj:` rules see its bare
+/// `qualname`. No `pkg:` rule, nor any `obj:` rule that does not match the
+/// bare `qualname`, decides its execution, and the value settings of all
+/// those rules apply to it with the strictest winning; see [`ScopeQuery`].
 ///
 /// # Safety
 ///

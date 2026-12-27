@@ -62,6 +62,11 @@
 //! without a step stream is REFUSED rather than read as a recording with no
 //! steps, because those two are different claims and only one of them is
 //! usually true.
+//!
+//! A value event whose tag this reader does not know refuses the trace too
+//! (`UnknownValueEventTag`), rather than being skipped: the events after it
+//! may depend on it, and a trace read without it would be shown as if it were
+//! whole.
 
 use codetracer_ctfs::CtfsReader;
 use codetracer_trace_types::*;
@@ -274,9 +279,12 @@ fn assemble(
         let t = tables
             .type_record(type_id as u64)
             .map_err(|e| format!("split-stream reader: type {type_id} is unreadable: {e}"))?;
+        let kind = t.type_kind().unwrap_or(TypeKind::Raw);
+        let lang_type =
+            crate::interning_tables_reader::utf8_name(t.lang_type, "lang_type").map_err(|e| format!("split-stream reader: type {type_id}: {e}"))?;
         out.push(TraceLowLevelEvent::Type(TypeRecord {
-            kind: t.type_kind().unwrap_or(TypeKind::Raw),
-            lang_type: String::from_utf8_lossy(&t.lang_type).into_owned(),
+            kind,
+            lang_type,
             specific_info: TypeSpecificInfo::None,
         }));
     }
@@ -329,10 +337,12 @@ fn assemble(
         let (path_id, line) = f
             .path_id_and_line(&space)
             .map_err(|e| format!("split-stream reader: function {function_id} has an undecodable position: {e:?}"))?;
+        let name = crate::interning_tables_reader::utf8_name(f.name, "function name")
+            .map_err(|e| format!("split-stream reader: function {function_id}: {e}"))?;
         out.push(TraceLowLevelEvent::Function(FunctionRecord {
             path_id: PathId(path_id),
             line: Line(line),
-            name: String::from_utf8_lossy(&f.name).into_owned(),
+            name,
         }));
     }
 
@@ -345,6 +355,7 @@ fn assemble(
                 .to_string()
         })?;
     let mut values = ValueStreamReader::open(reader).map_err(|e| format!("split-stream reader: the value stream would not open: {e}"))?;
+    let versions = TraceVersions::of(reader);
     let mut calls = CallStreamReader::open(reader).map_err(|e| format!("split-stream reader: the call stream would not open: {e}"))?;
     let mut io = IoEventStreamReader::open(reader).map_err(|e| format!("split-stream reader: the I/O event stream would not open: {e}"))?;
 
@@ -384,6 +395,9 @@ fn assemble(
                 .map_err(|e| format!("split-stream reader: I/O event {idx} is unreadable: {e}"))?;
             io_by_step.entry(rec.step_id).or_default().push((
                 codetracer_trace_writer::event_stream::event_log_kind(rec.kind).map_err(|e| format!("split-stream reader: I/O event {idx}: {e}"))?,
+                // An I/O event's metadata and content are what the program
+                // wrote (stdout/stderr bytes and the like), not names: they
+                // may be any bytes, and they stay a lossy decode for display.
                 String::from_utf8_lossy(&rec.metadata).into_owned(),
                 String::from_utf8_lossy(&rec.content).into_owned(),
             ));
@@ -522,8 +536,8 @@ fn assemble(
             let entry = v
                 .read(i)
                 .map_err(|e| format!("split-stream reader: values for step {i} are unreadable: {e}"))?;
-            for ev in entry.events {
-                push_value_event(&mut out, ev)?;
+            for (event, ev) in entry.events.into_iter().enumerate() {
+                push_value_event(&mut out, ev, i, event, versions)?;
             }
         }
 
@@ -562,7 +576,98 @@ fn decode_return_value(bytes: &[u8]) -> Result<ValueRecord, String> {
     Ok(decode_cbor::<ValueRecord>(bytes, "a call's return value")?.unwrap_or(ValueRecord::None { type_id: TypeId(0) }))
 }
 
-fn push_value_event(out: &mut Vec<TraceLowLevelEvent>, ev: ValueStreamEvent) -> Result<(), String> {
+/// The format versions a container names: its header's and its `meta.dat`'s.
+/// A refusal names them, so that a product built on this reader can name the
+/// release that reads the recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TraceVersions {
+    /// The container version from the CTFS header.
+    container: u8,
+    /// The `meta.dat` schema version; `None` when the container has no
+    /// `meta.dat`, or one too short to hold a version.
+    meta_dat: Option<u16>,
+}
+
+impl TraceVersions {
+    fn of(reader: &mut CtfsReader) -> Self {
+        // magic (4 bytes), then the version, u16 LE.
+        let meta_dat = reader
+            .read_file("meta.dat")
+            .ok()
+            .and_then(|meta| meta.get(4..6).map(|v| u16::from_le_bytes([v[0], v[1]])));
+        TraceVersions {
+            container: reader.version(),
+            meta_dat,
+        }
+    }
+}
+
+/// A `values.dat` event whose tag this reader does not know.
+///
+/// `trace-events.md` §"Forward Compatibility and Self-Delimiting Events",
+/// item 2: such a tag, of any value, refuses the trace. The codec still frames
+/// a length-prefixed unknown event (`ValueStreamEvent::Unknown`); it is here,
+/// where the events are published, that it becomes a refusal. The read
+/// returns this, as its error text, and no events.
+///
+/// Crate-private: every public read in this module returns `String` errors,
+/// so the text is the whole contract callers see. Whether to give callers a
+/// typed error to match on is left as a separate API decision rather than
+/// committing a half-public type now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnknownValueEventTag {
+    /// The `values.dat` record (the step index, by the parallel-index
+    /// invariant) that carries the event.
+    record: u64,
+    /// The event's position within that record.
+    event: usize,
+    /// The unknown tag byte.
+    tag: u8,
+    /// The format versions the trace names.
+    versions: TraceVersions,
+}
+
+impl std::fmt::Display for UnknownValueEventTag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let meta_dat = match self.versions.meta_dat {
+            Some(v) => format!("meta.dat version {v}"),
+            None => "no meta.dat version".to_string(),
+        };
+        write!(
+            f,
+            "split-stream reader: values.dat record {} carries a value event with tag {} (event {} of the record), \
+             which this reader does not know; the recording requires a newer reader (container version {}, {meta_dat}). \
+             The trace is refused rather than read without the event, because the events after it may depend on it",
+            self.record, self.tag, self.event, self.versions.container
+        )
+    }
+}
+
+/// The text with which this reader refuses the container `reader` is open on,
+/// when event `event` of its `values.dat` record `record` has the tag `tag`,
+/// which this reader does not know.
+///
+/// For another reader over the same container that must refuse it the same
+/// way (the C ABI's value readers), so that every reader names the stream, the
+/// record, the event, the tag and the trace's versions in the same words. Like
+/// the rest of this module it gives the text, not a type.
+pub fn unknown_value_event_tag_refusal(reader: &mut CtfsReader, record: u64, event: usize, tag: u8) -> String {
+    UnknownValueEventTag {
+        record,
+        event,
+        tag,
+        versions: TraceVersions::of(reader),
+    }
+    .to_string()
+}
+
+fn push_value_event(
+    out: &mut Vec<TraceLowLevelEvent>,
+    ev: ValueStreamEvent,
+    record: u64,
+    event: usize,
+    versions: TraceVersions,
+) -> Result<(), String> {
     match ev {
         ValueStreamEvent::StepValues { values } => {
             for (name_id, blob) in values {
@@ -628,44 +733,17 @@ fn push_value_event(out: &mut Vec<TraceLowLevelEvent>, ev: ValueStreamEvent) -> 
                 }));
             }
         }
-        // A self-delimiting event this binary has no `TraceLowLevelEvent`
-        // spelling for (tag >= 10, length-prefixed). Skipping it is the point
-        // of the self-delimiting design — a reader older than a tag stays
-        // usable instead of refusing the whole recording — but skipping it
-        // QUIETLY would make a trace that carries records this reader cannot
-        // show indistinguishable from one that carries none. So it is counted
-        // and named once per tag, matching what the Nim reader reports for the
-        // same container.
-        ValueStreamEvent::Unknown { tag, payload } => {
-            warn_unknown_value_tag_once(tag, payload.len());
+        ValueStreamEvent::Unknown { tag, .. } => {
+            return Err(UnknownValueEventTag {
+                record,
+                event,
+                tag,
+                versions,
+            }
+            .to_string());
         }
     }
     Ok(())
-}
-
-/// Name an unhandled value-stream tag on stderr, once per distinct tag per
-/// process.
-///
-/// Once per tag rather than once per occurrence: an unknown tag typically
-/// appears on a large fraction of the steps in a recording, and a per-record
-/// warning would bury the rest of the output while telling the reader nothing
-/// the first line did not.
-fn warn_unknown_value_tag_once(tag: u8, payload_len: usize) {
-    use std::sync::{Mutex, OnceLock};
-    static SEEN: OnceLock<Mutex<std::collections::HashSet<u8>>> = OnceLock::new();
-    let seen = SEEN.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
-    // A poisoned lock here means another thread panicked mid-warning; the
-    // tally is advisory, so recover the set rather than propagate the panic
-    // into a trace read that is otherwise fine.
-    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.insert(tag) {
-        eprintln!(
-            "WARNING: values.dat carries a tag-{tag} event ({payload_len} byte payload) that this \
-             reader has no representation for; events of this tag are being SKIPPED. The \
-             container was written by a newer writer — rebuild this binary from \
-             codetracer-trace-format to see them."
-        );
-    }
 }
 
 fn pass_by_from_ordinal(pass_by: u8) -> PassBy {

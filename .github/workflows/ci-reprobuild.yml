@@ -133,9 +133,6 @@ jobs:
           # `pins/reprobuild.json` in metacraft-labs/metacraft-github-actions,
           # with the companion revisions that pinned revision locks. Windows
           # ARM64 runs it as x64 under emulation.
-          # The job's own token, which can only read: everything the job reads
-          # is public, and this token lasts as long as the job.
-          gh-token: ${{ github.token }}
 
       - name: Capture public SDK build resource outcome
         continue-on-error: true

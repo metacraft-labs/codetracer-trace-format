@@ -52,14 +52,6 @@ jobs:
     runs-on: [self-hosted, nixos]
 
     steps:
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       # Checked out at the workspace root. The runner's layout is
       # `.../_work/<repo>/<repo>`, so this checkout already sits where every
       # recorder looks for it: `${GITHUB_WORKSPACE}/../codetracer-trace-format`
@@ -75,10 +67,14 @@ jobs:
       # sources this repo's codetracer_trace_writer_nim crate (which the
       # three Rust recorders path-depend on) compiles in its build script.
       - name: Setup dev env
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
+          # A read-only token for the one private repository this action clones,
+          # for its own steps only; no later step sees it.
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          repositories: codetracer-native-recorder
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           siblings: |
@@ -123,9 +119,16 @@ jobs:
           nix develop "${SIBLINGS}/codetracer-js-recorder" --command bash -c \
             'cd "${SIBLINGS}/codetracer-js-recorder" && cargo test --manifest-path crates/recorder_native/Cargo.toml --test storage_contract_conformance'
 
-      # The Nim test reads the token list from ../codetracer-trace-format.
+      # The Nim test reads the list of contract tokens from
+      # ../codetracer-trace-format. This recorder's dev shell has private
+      # inputs, so the step gets a token for them, revoked when it ends.
       - name: codetracer-native-recorder
         if: success() || failure()
-        run: |
-          nix develop "${SIBLINGS}/codetracer-native-recorder" --command bash -c \
-            'cd "${SIBLINGS}/codetracer-native-recorder/ct_recorder" && nim c -r --hints:off tests/test_recorder_storage_conformance.nim'
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@021577a76ba4b2beb7fbffd6916f7d11e903c3be
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          repositories: codetracer-native-recorder codetracer-rr codetracer-native-test-programs
+          run: |
+            nix develop "${SIBLINGS}/codetracer-native-recorder" --command bash -c \
+              'cd "${SIBLINGS}/codetracer-native-recorder/ct_recorder" && nim c -r --hints:off tests/test_recorder_storage_conformance.nim'

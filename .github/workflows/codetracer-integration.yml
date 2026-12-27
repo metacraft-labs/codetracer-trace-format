@@ -31,26 +31,10 @@ jobs:
     runs-on: [self-hosted, nixos]
 
     steps:
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Checkout codetracer-trace-format
         uses: actions/checkout@v5
 
-      - name: Check required secrets
-        run: |
-          TOKEN="${{ steps.app-token.outputs.token }}"
-          if [[ -z "$TOKEN" ]]; then
-            echo "::error::CI_TOKEN_PROVIDER_APP_ID secret is not configured. This secret is required to clone the codetracer repo (which has private submodules). Please add it in the repo Settings > Secrets and variables > Actions."
-            exit 1
-          fi
-
-      # setup-dev-env installs Nix + Git auth and clones the cross-repo
+      # setup-dev-env installs Nix and clones the cross-repo
       # siblings this job needs, replacing the former
       # nixos-modules/setup-nix + manifest-checkout + resolve-ref +
       # per-sibling clone-repo steps.
@@ -74,14 +58,14 @@ jobs:
       # reference them through ${SIBLINGS} accordingly. This repo's own
       # checkout is the workspace root, where the committed lock is read.
       - name: Setup dev env
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
-          # The integration build runs past the hour the minted token lives;
-          # the broker re-mints the Nix credential before it expires.
+          # A read-only token for the one private repository this action clones,
+          # for its own steps only; no later step sees it.
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          repositories: codetracer-native-recorder
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           siblings: |
@@ -99,15 +83,12 @@ jobs:
           echo "SIBLINGS=${SIBLINGS}" >> "$GITHUB_ENV"
           echo "CODETRACER_TRACE_FORMAT_NIM_DIR=${SIBLINGS}/codetracer-trace-format-nim" >> "$GITHUB_ENV"
 
-      # codetracer/src/db-backend/build.rs (line 762) invokes
-      # `direnv exec <native-recorder-dir> bash ct_emulator/build_native_api.sh`
-      # to compile the Nim MCR emulator's C generation pipeline.  On
-      # the self-hosted runners direnv rejects the cloned .envrc as
-      # untrusted, so build.rs panics before the emulator C files
-      # are emitted.  Pre-allowing the .envrc here makes direnv treat
-      # the file as authorized for this checkout; the allow is scoped
-      # to the per-job workspace and disappears when the runner cleans
-      # up.
+      # codetracer/src/db-backend/build.rs runs
+      # ct_emulator/build_native_api.sh in codetracer-native-recorder's
+      # environment, through `repro exec`, to compile the Nim MCR
+      # emulator's C generation pipeline.  direnv does not trust a freshly
+      # cloned .envrc; this allows the one of this checkout, in the per-job
+      # workspace only.
       - name: Pre-allow direnv for codetracer-native-recorder
         run: |
           if [[ -f "${SIBLINGS}/codetracer-native-recorder/.envrc" ]]; then
@@ -160,6 +141,29 @@ jobs:
           cd "${SIBLINGS}/codetracer"
           git add libs/codetracer-trace-format
           git -c user.name="CI" -c user.email="ci@local" commit --no-gpg-sign -m "CI: use PR trace-format code" || true
+
+      # The test below needs codetracer's dev shell, and db-backend's build.rs
+      # enters codetracer-native-recorder's through `repro exec`. The private
+      # inputs these shells read are fetched here, with a token for the
+      # repositories named below that is revoked when this step ends, and the
+      # test then finds them in the store. The test itself gets no token: it can run
+      # longer than the hour a token lives, and Nix presents an expired one
+      # even for public sources, which GitHub refuses.
+      - name: Fetch the private flake inputs the test needs
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@021577a76ba4b2beb7fbffd6916f7d11e903c3be
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          repositories: codetracer-native-backend codetracer-native-recorder codetracer-visual-replay codetracer-rr codetracer-native-test-programs
+          run: |
+            set -euo pipefail
+            system="$(nix eval --impure --raw --expr builtins.currentSystem)"
+            for repo in codetracer codetracer-native-recorder; do
+              cd "${SIBLINGS}/${repo}"
+              nix eval --raw --no-write-lock-file ".?submodules=1#devShells.${system}.default.drvPath" >/dev/null
+            done
+            cd "${SIBLINGS}/codetracer"
+            nix develop '.?submodules=1' --command repro exec "${SIBLINGS}/codetracer-native-recorder" -- true
 
       # This step builds the *sibling* codetracer repo via its own flake's
       # dev env (`nix develop` in codetracer/), not this repo's, so it is

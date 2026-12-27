@@ -19,6 +19,8 @@ concurrency:
 jobs:
   windows-test:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -29,14 +31,6 @@ jobs:
       REPRO_TOOL_PROVISIONING: tarball
     steps:
       - uses: actions/checkout@v5
-
-      - name: Generate CI token
-        id: ci_token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
 
       # The pinned Cap'n Proto constructor builds from source on native ARM64.
       # Supply its declared CMake prerequisite from exact official archive pins.
@@ -62,7 +56,6 @@ jobs:
           # `pins/reprobuild.json` in metacraft-labs/metacraft-github-actions,
           # with the companion revisions that pinned revision locks. ARM64 runs
           # it as x64 under emulation.
-          gh-token: ${{ steps.ci_token.outputs.token }}
 
       - name: Verify the declared Cap'n Proto executable
         shell: bash

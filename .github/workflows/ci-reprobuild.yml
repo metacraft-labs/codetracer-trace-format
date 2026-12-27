@@ -37,8 +37,20 @@ env:
   CARGO_BUILD_JOBS: "4"
 
 jobs:
+  # The Linux arm64 leg runs on the runner this job chooses: GitHub's hosted
+  # ubuntu-24.04-arm for a public repository, our own arm64 runners otherwise.
+  choose-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: ubuntu-24.04-arm
+      fallback: '["self-hosted","linux","arm64"]'
+
   reprobuild:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: choose-linux-arm64
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
     strategy:
       fail-fast: false
@@ -49,17 +61,18 @@ jobs:
             runner: [self-hosted, linux, x64, ephemeral, incus]
           - os: linux
             arch: arm64
-            runner: eph-linux-arm64
+            # no `runner`: choose-linux-arm64 names it
           - os: macos
             arch: arm64
-            runner: eph-macos-arm64
+            # A persistent Mac, not an ephemeral one.
+            runner: [self-hosted, macos, arm64]
           - os: windows
             arch: x64
             runner: eph-win-x64
           - os: windows
             arch: arm64
             runner: eph-win-arm64
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner || fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
     steps:
       - uses: actions/checkout@v4
 

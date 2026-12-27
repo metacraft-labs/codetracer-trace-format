@@ -51,6 +51,8 @@ jobs:
   reprobuild:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: choose-linux-arm64
+    permissions:
+      contents: read
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
     strategy:
       fail-fast: false
@@ -76,25 +78,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The token authenticates the Nix steps below and, on Windows, the
-      # downloads of setup-dev-env. It names the job's one sibling
-      # (.github/sibling-repos); everything else the job reads is public.
-      - name: Mint installation token for cross-repo sibling clones
-        id: ci_token
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-          repositories: |
-            codetracer-trace-format-nim
-          permission-contents: read
-
       - name: Install Nix for the declared platform shell
         if: runner.os != 'Windows'
         uses: metacraft-labs/metacraft-github-actions/setup-nix@dev
-        with:
-          gh-token: ${{ steps.ci_token.outputs.token }}
 
       - name: Expose the declared non-SIP shell
         if: runner.os != 'Windows'
@@ -136,11 +122,9 @@ jobs:
           # `pins/reprobuild.json` in metacraft-labs/metacraft-github-actions,
           # with the companion revisions that pinned revision locks. Windows
           # ARM64 runs it as x64 under emulation.
-          gh-token: ${{ steps.ci_token.outputs.token }}
-          # The source build of repro can outlast the hour the minted token
-          # lives; the broker re-mints the Nix credential before it expires.
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          # The job's own token, which can only read: everything the job reads
+          # is public, and this token lasts as long as the job.
+          gh-token: ${{ github.token }}
 
       - name: Capture public SDK build resource outcome
         continue-on-error: true

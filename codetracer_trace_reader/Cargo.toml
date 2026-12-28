@@ -32,7 +32,7 @@ zstd = "0.13"
 zstd-safe = "7.2"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-ruzstd = "0.8.1"
+ruzstd = "0.9.1"
 
 [dependencies.codetracer_trace_writer]
 workspace = true

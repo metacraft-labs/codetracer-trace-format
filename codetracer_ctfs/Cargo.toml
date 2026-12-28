@@ -45,7 +45,7 @@ zstd = { version = "0.13", optional = true, default-features = false }
 # frames are standard-conformant, so containers written through it are read
 # back by the ordinary libzstd-backed host readers (`ct-print`, the Nim
 # reader).  See `zstd_compat`.
-ruzstd = { version = "0.8.1", optional = true }
+ruzstd = { version = "0.9.1", optional = true }
 
 # `ureq` is only needed by `trace_storage` for HTTP uploads, which is
 # disabled on `wasm32-unknown-unknown` (see `src/lib.rs`).  Restricting

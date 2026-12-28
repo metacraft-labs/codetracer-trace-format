@@ -45,7 +45,7 @@ zeekstd = "0.6.0"
 zstd = "0.13"
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-ruzstd = "0.8.1"
+ruzstd = "0.9.1"
 
 [dev-dependencies]
 codetracer_trace_reader = { path = "../codetracer_trace_reader" }

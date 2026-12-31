@@ -1,0 +1,47 @@
+name: Runner mounts
+
+on:
+  push:
+    branches: [agents]
+    paths: [".github/workflows/runner-mounts.yml"]
+
+permissions: {}
+
+jobs:
+  mounts:
+    runs-on: [self-hosted, linux, x64, ephemeral, incus]
+    timeout-minutes: 5
+    steps:
+      - name: Print which mounts work
+        shell: bash
+        run: |
+          # Tries mounts in a user and mount namespace of its own, on empty temporary folders.
+          set -u
+          d=$(mktemp -d) || exit 2
+          trap 'rm -rf -- "$d"' EXIT
+          mkdir -p "$d"/{view/tmp,view/park,empty,home/keep,home/other,ro,sub/deep}
+          : >"$d/home/other/file"; : >"$d/ro/file"; : >"$d/plain"
+          echo "kernel $(uname -r), $(unshare --version), $(mount --version | cut -d, -f1), uid $(id -u)"
+          echo "in a user namespace already: $([ "$(awk '{print $3}' /proc/self/uid_map | head -1)" = 4294967295 ] && echo no || echo yes)"
+          n=0 bad=0
+          step() { # step <what> <command...>
+          	local what=$1 out; shift; n=$((n + 1))
+          	if out=$("$@" 2>&1); then echo "ok      $what"; else bad=$((bad + 1)); echo "REFUSED $what: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)"; fi
+          }
+          box=(unshare --user --map-root-user --mount --propagation slave bash -euc)
+          step "a user and mount namespace, slave to the machine's mounts" "${box[@]}" 'true'
+          step "a small tmpfs" "${box[@]}" 'mount -t tmpfs -o mode=0700 probe "$1/view/park"; : >"$1/view/park/x"' - "$d"
+          step "a tmpfs marked unbindable, then private" "${box[@]}" 'mount -t tmpfs probe "$1/view/park"; mount --make-unbindable "$1/view/park"; mount --make-private "$1/view/park"' - "$d"
+          step "a folder bound over another" "${box[@]}" 'mount --bind "$1/empty" "$1/home"; [ -z "$(ls -A "$1/home")" ]' - "$d"
+          step "a folder bound with everything below it" "${box[@]}" 'mount -t tmpfs probe "$1/sub/deep"; : >"$1/sub/deep/x"; mount --rbind "$1/sub" "$1/empty"; [ -e "$1/empty/deep/x" ]' - "$d"
+          step "a bind that is read only all the way down" "${box[@]}" 'mount -t tmpfs probe "$1/sub/deep"; mount -o rbind,ro=recursive "$1/sub" "$1/sub"; ! : 2>/dev/null >"$1/sub/deep/x"; ! : 2>/dev/null >"$1/sub/x"' - "$d"
+          step "a new folder over /tmp" "${box[@]}" 'mount --rbind "$1/view/tmp" /tmp; [ -z "$(ls -A /tmp)" ]' - "$d"
+          step "/dev/null over a file" "${box[@]}" 'mount --bind /dev/null "$1/plain"; [ -c "$1/plain" ]' - "$d"
+          step "a tree of mounts taken away again" "${box[@]}" 'mount -t tmpfs probe "$1/view/park"; mkdir "$1/view/park/a"; mount --bind "$1/empty" "$1/view/park/a"; umount -R -l "$1/view/park"; [ ! -e "$1/view/park/a" ]' - "$d"
+          step "a folder put back below one that is covered" "${box[@]}" 'mount -t tmpfs probe "$1/view/park"; mkdir "$1/view/park/a"; mount --rbind "$1/home/keep" "$1/view/park/a"; mount --bind "$1/empty" "$1/home"; mkdir -p "$1/home/keep"; mount --rbind "$1/view/park/a" "$1/home/keep"; [ ! -e "$1/home/other" ]' - "$d"
+          step "the caller's own user number again, in a second user namespace" "${box[@]}" 'unshare --user --map-user="$2" --map-group="$3" -- bash -c "[ \$(id -u) = $2 ]"' - "$d" "$(id -u)" "$(id -g)"
+          step "from there a covered folder stays covered" "${box[@]}" 'mount --bind "$1/empty" "$1/home"; unshare --user --map-user="$2" --map-group="$3" -- bash -c "! umount \"\$1/home\" 2>/dev/null && [ ! -e \"\$1/home/other\" ]" - "$1"' - "$d" "$(id -u)" "$(id -g)"
+          [ -e "$d/home/other/file" ] && [ ! -e "$d/view/park/x" ] && echo "ok      nothing of it is left outside" || { echo "REFUSED: a mount is visible outside"; bad=$((bad + 1)); }
+          n=$((n + 1))
+          [ "$bad" = 0 ] && { echo "RESULT all $n steps work"; exit 0; }
+          echo "RESULT $bad of $n steps refused"; exit 1

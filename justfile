@@ -14,6 +14,14 @@ test:
   repro test
   bash codetracer_trace_writer_nim/tests/nimcache_environment.sh
 
+# Build codetracer_trace_writer_nim for aarch64-unknown-linux-gnu on an x86_64
+# Linux host, as `maturin --zig` builds a recorder wheel, and run its tests and
+# a small recording under qemu-user (codetracer_trace_writer_nim/tests/cross_aarch64.sh).
+# Its own dev shell (.#cross-aarch64) carries the aarch64 Rust std, zig, qemu-user
+# and an aarch64 glibc; `build` or `run` does one half.
+test-cross-aarch64 mode="all":
+  nix develop .#cross-aarch64 --command bash codetracer_trace_writer_nim/tests/cross_aarch64.sh {{mode}}
+
 test-direct:
   cargo test --verbose
   bash codetracer_trace_writer_nim/tests/nimcache_environment.sh

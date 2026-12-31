@@ -76,6 +76,30 @@ Authored and maintained by Metacraft Labs, Ltd
 
 LICENSE: MIT
 
+## Building the Nim writer for another CPU
+
+`codetracer_trace_writer_nim`'s build script compiles the Nim archive for Cargo's
+target. When the target has the host's CPU and OS, the build is unchanged, also
+for a different ABI or C library (windows-gnu on an MSVC host, musl on glibc). When
+the CPU or OS differs, the build script passes Nim the target CPU and OS and the
+target's C compiler, from `CC_<target>`, `CC_<target_with_underscores>` or
+`TARGET_CC`, the first that is not empty (`maturin --zig` sets these). That value
+must name one program: Nim puts its options right after it, so a command with
+arguments goes in a wrapper script. On macOS the system clang is used with `-arch` when no compiler is set.
+A Linux cross build without one is refused by name, because the host's `CC`
+would compile for the host. Linking a prebuilt archive
+(`CODETRACER_TRACE_WRITER_NIM_PREBUILT`) needs none of this.
+
+Either way, the build script reads the header of every object in the archive and
+stops, naming the first one that is not for Cargo's target. For macOS, the Nim
+objects are compiled for the same oldest macOS version as the Rust code
+(`MACOSX_DEPLOYMENT_TARGET`, or rustc's default for the target).
+
+`just test-cross-aarch64` builds the crate for `aarch64-unknown-linux-gnu` on an
+x86_64 Linux host and runs its tests and a small recording under qemu-user.
+`codetracer_trace_writer_nim/tests/cross_macos_x86_64.sh` does the same for
+`x86_64-apple-darwin` on an Apple-silicon Mac (the runs need Rosetta).
+
 ## MSVC host C-runtime interoperability
 
 The Nim writer's Rust build adapter follows Cargo's `crt-static` target context

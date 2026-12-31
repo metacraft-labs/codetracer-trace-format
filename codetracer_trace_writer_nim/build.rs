@@ -18,6 +18,26 @@
 //! `<prefix>/include/codetracer_trace_writer.h`. Nothing is compiled and no
 //! Nim toolchain is needed.
 //!
+//! A cross build (Cargo's `TARGET` is not its `HOST`, as in `maturin --zig
+//! --target aarch64-unknown-linux-gnu`) compiles the archive for the target:
+//! Nim gets the target's CPU and OS and the target's C compiler from
+//! `CC_<target>` / `CC_<target_with_underscores>` / `TARGET_CC` (on macOS the
+//! system clang with `-arch` when none is set). Without them Nim would compile
+//! for the host and the link would fail on the host's objects; a Linux cross
+//! build with none of those set is refused by name. A build whose target has
+//! the host's CPU and OS (a native build, but also windows-gnu on an MSVC host
+//! or musl on a glibc host) passes Nim nothing more than before. A prebuilt
+//! archive needs none of this. `nim_target.rs` holds the rule.
+//!
+//! Whichever way the archive came, every object in it must be for Cargo's
+//! target, or the build stops and names the first that is not
+//! (`archive_target.rs`). A recorder's release cross-builds wheels it cannot
+//! run, so nothing later would notice.
+//!
+//! For macOS the Nim objects get the deployment target Rust uses (asked of
+//! rustc, which honours `MACOSX_DEPLOYMENT_TARGET`). Otherwise clang takes the
+//! SDK's version, and the archive needs a newer macOS than the crate says.
+//!
 //! libzstd (which the Nim CTFS code links) is supplied by the `zstd-sys`
 //! crate dependency: it builds libzstd from source with the active
 //! toolchain (MSVC-clean on Windows) and exposes `DEP_ZSTD_ROOT`, where the
@@ -30,7 +50,9 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod archive_target;
 mod msvc_runtime;
+mod nim_target;
 mod nimcache_path;
 
 /// Recursively collect the Nim source files under `dir` (`.nim` / `.nims` /
@@ -92,6 +114,7 @@ fn main() {
             prefix.display(),
             lib_name,
         );
+        assert_is_for_the_target(&archive);
         assert_reports_its_build(&archive);
         println!("cargo:rerun-if-changed=build.rs");
         println!("cargo:rerun-if-changed={}", archive.display());
@@ -148,6 +171,36 @@ fn main() {
     // the objects too.
     if let Ok(bytes) = fs::read(nim_repo.join("build_ffi.nims")) {
         bytes.hash(&mut nim_src_hasher);
+    }
+    // The target's CPU, OS and C compiler (empty unless the target's CPU or OS
+    // is not the host's; see nim_target.rs). Computed here, on the compile path
+    // only, so a prebuilt archive needs no target compiler, and folded into the
+    // nimcache key: objects from another target compiler are never reused.
+    let host = env::var("HOST").expect("HOST is set by Cargo");
+    let target_triple = env::var("TARGET").expect("TARGET is set by Cargo");
+    for name in nim_target::compiler_variables(&target_triple) {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
+    let compiler = nim_target::target_compiler(&target_triple, |name| env::var(name).ok());
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let build = nim_target::Build {
+        host: &host,
+        target: &target_triple,
+        arch: &target_arch,
+        os: &target_os,
+    };
+    let cross_arguments = nim_target::nim_arguments(&build, compiler.as_deref()).unwrap_or_else(|message| panic!("{message}"));
+    // Only a cross build changes the key, so a native build keeps its nimcache.
+    if !cross_arguments.is_empty() {
+        cross_arguments.hash(&mut nim_src_hasher);
+    }
+    // clang reads it from the environment, where Nim does not see a change, so
+    // it is part of the nimcache key too.
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+    let macos_version = (target_os == "macos").then(|| macos_deployment_target(&target_triple));
+    if let Some(version) = &macos_version {
+        version.hash(&mut nim_src_hasher);
     }
     let nim_src_hash = nim_src_hasher.finish();
 
@@ -282,6 +335,12 @@ fn main() {
     if let Some(argument) = runtime_argument {
         nim.arg(argument);
     }
+    // The target's CPU, OS and C compiler, for a cross build only (see the
+    // header and nim_target.rs); nothing when the target has the host's CPU and OS.
+    nim.args(&cross_arguments);
+    if let Some(version) = &macos_version {
+        nim.env("MACOSX_DEPLOYMENT_TARGET", version);
+    }
     // ``CODETRACER_TRACE_FORMAT_NIM_EXTRA_PATHS`` (the host platform's path
     // separator: `:` on POSIX, `;` on Windows)
     // injects additional ``--path:`` directives.  Callers that skip
@@ -303,6 +362,7 @@ fn main() {
 
     let status = nim.status().expect("failed to run `nim` -- the Nim compiler must be on PATH");
     assert!(status.success(), "nim static-library build (build_ffi.nims) failed");
+    assert_is_for_the_target(&lib_path);
     assert_reports_its_build(&lib_path);
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
@@ -328,6 +388,44 @@ fn emit_link_libs(msvc: bool) {
     }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-lib=framework=Security");
+    }
+}
+
+/// The oldest macOS Rust compiles `target` for, e.g. `10.12`.
+fn macos_deployment_target(target: &str) -> String {
+    let rustc = env::var_os("RUSTC").expect("RUSTC is set by Cargo");
+    let output = Command::new(rustc)
+        .args(["--print", "deployment-target", "--target", target])
+        .output()
+        .expect("failed to run rustc");
+    // `MACOSX_DEPLOYMENT_TARGET=10.12` (an older rustc: `deployment_target=10.12`)
+    let printed = String::from_utf8_lossy(&output.stdout);
+    match printed.trim().split_once('=') {
+        Some((_, version)) if output.status.success() => version.to_string(),
+        _ => panic!(
+            "rustc does not say the deployment target of {target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    }
+}
+
+/// Refuse an archive with an object for another processor or in another object
+/// format than Cargo's target (see `archive_target.rs`).
+fn assert_is_for_the_target(archive: &Path) {
+    let bytes = fs::read(archive).unwrap_or_else(|e| panic!("cannot read {}: {e}", archive.display()));
+    let variable = |name: &str| env::var(name).unwrap_or_else(|e| panic!("{name} is set by Cargo: {e}"));
+    let (triple, arch, os) = (variable("TARGET"), variable("CARGO_CFG_TARGET_ARCH"), variable("CARGO_CFG_TARGET_OS"));
+    let (pointer_width, endian) = (variable("CARGO_CFG_TARGET_POINTER_WIDTH"), variable("CARGO_CFG_TARGET_ENDIAN"));
+    let target = archive_target::Target {
+        triple: &triple,
+        arch: &arch,
+        os: &os,
+        pointer_width: &pointer_width,
+        endian: &endian,
+    };
+    match archive_target::check(&bytes, &target) {
+        Ok(objects) => println!("{}: all {objects} objects are for {triple}", archive.display()),
+        Err(message) => panic!("the Nim archive {} cannot be linked for {triple}: {message}", archive.display()),
     }
 }
 

@@ -2021,6 +2021,66 @@ impl CtfsTraceWriter {
         self.writing_functions = false;
     }
 
+    /// Start recording into `writer`, an empty container: every stream, table
+    /// and count of an earlier recording is dropped, and the members are
+    /// created.
+    fn begin_in(&mut self, writer: CtfsWriter) {
+        self.container_bytes = None;
+        self.ctfs_writer = Some(writer);
+
+        // Column-aware mode: arm the Nim-parity position space, step policy and
+        // exec-stream encoder, and leave `StepStreamBuilder` disarmed so only
+        // one of the two owns `steps.dat`.
+        self.position_space = PositionSpace::new(self.column_aware_active);
+        self.step_encoder = StepEncoder::new();
+        // The one `steps.dat` chunk encoder. The column-aware path writes into
+        // it directly; the line-only path through `StepStreamBuilder`.
+        let mut exec_encoder = ExecStreamEncoder::new(self.steps_chunk_size, EXEC_COMPRESSION_LEVEL);
+        if self.line_hits_requested {
+            exec_encoder.enable_line_hits();
+        }
+        self.exec_encoder = Some(exec_encoder);
+        self.calls_sink = Some(ChunkSink::new("calls.dat", self.calls_chunk_size, DEFAULT_CALLS_ZSTD_LEVEL));
+        self.values_sink = Some(ChunkSink::new("values.dat", self.values_chunk_size, DEFAULT_CALLS_ZSTD_LEVEL));
+        self.events_sink = Some(ChunkSink::new("events.dat", self.events_chunk_size, DEFAULT_CALLS_ZSTD_LEVEL));
+        self.members = None;
+        self.marker_labels = None;
+        self.correlation_markers.clear();
+        self.meta_committed = false;
+        self.interning_published = [(0, 0); 4];
+        self.interning_dirty = [false; 4];
+        self.write_error = None;
+        self.spans = None;
+        self.last_crossing_id = 0;
+        self.open_crossings.clear();
+        self.pending_line_lengths = None;
+
+        // Every stream is written: each event kind has exactly one stream to
+        // live in (`trace-events.md` §"Event Variants by Stream"), so a
+        // container missing one has lost that kind of event. There is no
+        // switch to turn one off.
+        self.call_stream_builder = Some(CallStreamBuilder::new());
+        // The line-only step builder; a column-aware trace uses `exec_encoder`.
+        self.step_stream_builder = if !self.column_aware_active {
+            Some(StepStreamBuilder::new())
+        } else {
+            None
+        };
+        self.step_map_builder = if !self.column_aware_active {
+            Some(crate::step_map::StepMapBuilder::new())
+        } else {
+            None
+        };
+        self.value_stream_builder = Some(ValueStreamBuilder::new());
+        self.io_event_stream_builder = Some(IoEventStreamBuilder::new());
+        // In column-aware mode `paths.dat` records are spec Layout A.
+        let mut tables = InterningTablesBuilder::new();
+        tables.set_column_aware(self.column_aware_active);
+        tables.set_line_count_table(self.line_count_table);
+        self.interning_tables_builder = Some(tables);
+        self.open_members();
+    }
+
     /// Publish everything sealed so far (`ctfs-container.md` §6,
     /// "Durability", rule 2): the sealed chunks' bytes and index entries,
     /// every interning record registered so far, then the root entries of
@@ -2068,6 +2128,11 @@ impl CtfsTraceWriter {
             Ok(())
         })();
         self.latch(result.map_err(|e| format!("publishing a sealed chunk: {e}")));
+        // A write that fails ends the publication (`ctfs-container.md` §6,
+        // "Durability", rule 7): no entry names what is not in the container.
+        if self.write_error.is_some() {
+            return;
+        }
 
         let members = self.members.as_ref().expect("checked above");
         let mut handles: Vec<codetracer_ctfs::FileHandle> = writes.iter().map(|(h, _)| *h).collect();
@@ -2492,61 +2557,7 @@ impl TraceWriter for CtfsTraceWriter {
             }
             CtfsOutput::Memory => CtfsWriter::create_in_memory(4096, 31, codetracer_ctfs::CompressionMethod::None)?,
         };
-        self.container_bytes = None;
-        self.ctfs_writer = Some(writer);
-
-        // Column-aware mode: arm the Nim-parity position space, step policy and
-        // exec-stream encoder, and leave `StepStreamBuilder` disarmed so only
-        // one of the two owns `steps.dat`.
-        self.position_space = PositionSpace::new(self.column_aware_active);
-        self.step_encoder = StepEncoder::new();
-        // The one `steps.dat` chunk encoder. The column-aware path writes into
-        // it directly; the line-only path through `StepStreamBuilder`.
-        let mut exec_encoder = ExecStreamEncoder::new(self.steps_chunk_size, EXEC_COMPRESSION_LEVEL);
-        if self.line_hits_requested {
-            exec_encoder.enable_line_hits();
-        }
-        self.exec_encoder = Some(exec_encoder);
-        self.calls_sink = Some(ChunkSink::new("calls.dat", self.calls_chunk_size, DEFAULT_CALLS_ZSTD_LEVEL));
-        self.values_sink = Some(ChunkSink::new("values.dat", self.values_chunk_size, DEFAULT_CALLS_ZSTD_LEVEL));
-        self.events_sink = Some(ChunkSink::new("events.dat", self.events_chunk_size, DEFAULT_CALLS_ZSTD_LEVEL));
-        self.members = None;
-        self.marker_labels = None;
-        self.correlation_markers.clear();
-        self.meta_committed = false;
-        self.interning_published = [(0, 0); 4];
-        self.interning_dirty = [false; 4];
-        self.write_error = None;
-        self.spans = None;
-        self.last_crossing_id = 0;
-        self.open_crossings.clear();
-        self.pending_line_lengths = None;
-
-        // Every stream is written: each event kind has exactly one stream to
-        // live in (`trace-events.md` §"Event Variants by Stream"), so a
-        // container missing one has lost that kind of event. There is no
-        // switch to turn one off.
-        self.call_stream_builder = Some(CallStreamBuilder::new());
-        // The line-only step builder; a column-aware trace uses `exec_encoder`.
-        self.step_stream_builder = if !self.column_aware_active {
-            Some(StepStreamBuilder::new())
-        } else {
-            None
-        };
-        self.step_map_builder = if !self.column_aware_active {
-            Some(crate::step_map::StepMapBuilder::new())
-        } else {
-            None
-        };
-        self.value_stream_builder = Some(ValueStreamBuilder::new());
-        self.io_event_stream_builder = Some(IoEventStreamBuilder::new());
-        // In column-aware mode `paths.dat` records are spec Layout A.
-        let mut tables = InterningTablesBuilder::new();
-        tables.set_column_aware(self.column_aware_active);
-        tables.set_line_count_table(self.line_count_table);
-        self.interning_tables_builder = Some(tables);
-        self.open_members();
-
+        self.begin_in(writer);
         Ok(())
     }
 
@@ -2784,5 +2795,144 @@ mod tests {
         for (i, step) in step_events.iter().enumerate() {
             assert_eq!(step.line, Line(i as i64 + 1));
         }
+    }
+
+    /// A container in memory whose `fail_at`-th write fails; the ones after it
+    /// succeed again, as on a disk that was full and has room again.
+    #[derive(Clone, Default)]
+    struct FailsOnce(std::sync::Arc<std::sync::Mutex<FailsOnceState>>);
+
+    #[derive(Default)]
+    struct FailsOnceState {
+        bytes: std::io::Cursor<Vec<u8>>,
+        /// Where each write so far began.
+        writes: Vec<u64>,
+        fail_at: Option<usize>,
+        when_failed: Option<Vec<u8>>,
+    }
+
+    impl std::io::Write for FailsOnce {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let mut s = self.0.lock().unwrap();
+            let (n, at) = (s.writes.len(), s.bytes.position());
+            s.writes.push(at);
+            if s.fail_at == Some(n) {
+                s.when_failed = Some(s.bytes.get_ref().clone());
+                return Err(std::io::Error::other("no space left"));
+            }
+            s.bytes.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl std::io::Seek for FailsOnce {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.0.lock().unwrap().bytes.seek(pos)
+        }
+    }
+
+    impl std::io::Read for FailsOnce {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().bytes.read(buf)
+        }
+    }
+
+    impl codetracer_ctfs::CtfsStore for FailsOnce {
+        fn take_bytes(&mut self) -> Option<Vec<u8>> {
+            Some(self.0.lock().unwrap().bytes.get_ref().clone())
+        }
+    }
+
+    /// Record a short trace whose streams each seal several chunks.
+    fn record_into(store: &FailsOnce) -> Result<(), Box<dyn std::error::Error>> {
+        let mut w = CtfsTraceWriter::new_in_memory("fails_once", &[])
+            .with_steps_chunk_size(4)
+            .with_values_chunk_size(4)
+            .with_events_chunk_size(2)
+            .with_calls_chunk_size(2);
+        w.set_recording_id("01900000-0000-7000-8000-000000000001");
+        let store: Box<dyn codetracer_ctfs::CtfsStore> = Box::new(store.clone());
+        w.begin_in(CtfsWriter::create_in_store(store, 4096, 31, codetracer_ctfs::CompressionMethod::None)?);
+        let (a, b) = (Path::new("/src/a.py"), Path::new("/src/b.py"));
+        let int = AbstractTraceWriter::ensure_type_id(&mut w, TypeKind::Int, "int");
+        for i in 0..24i64 {
+            let path = if i % 2 == 0 { a } else { b };
+            let f = AbstractTraceWriter::ensure_function_id(&mut w, &format!("f{}", i % 5), path, Line(1));
+            AbstractTraceWriter::register_call(&mut w, f, vec![]);
+            AbstractTraceWriter::register_step(&mut w, path, Line(i + 1));
+            AbstractTraceWriter::register_variable_with_full_value(&mut w, &format!("v{}", i % 7), ValueRecord::Int { i, type_id: int });
+            AbstractTraceWriter::register_special_event(&mut w, EventLogKind::Write, "stdout", &format!("line {i}\n"));
+            AbstractTraceWriter::register_return(&mut w, ValueRecord::Int { i, type_id: int });
+        }
+        w.finish_writing_trace_events()
+    }
+
+    /// A write that fails ends the publication (`ctfs-container.md` §6,
+    /// "Durability", rule 7). Each write of a recording fails once, one
+    /// recording per write, and the recorder goes on, as its record calls
+    /// return nothing: the container must stay as it was then, every member
+    /// must read as the start of what the whole recording holds, and the
+    /// finish must fail.
+    #[test]
+    fn a_write_that_fails_once_leaves_the_container_as_it_was() {
+        let whole = FailsOnce::default();
+        record_into(&whole).expect("without a failure the recording finishes");
+        let (writes, image) = {
+            let s = whole.0.lock().unwrap();
+            (s.writes.clone(), s.bytes.get_ref().clone())
+        };
+        let whole: std::collections::HashMap<String, Vec<u8>> = codetracer_ctfs::CtfsReader::from_bytes(image)
+            .unwrap()
+            .members()
+            .unwrap()
+            .into_iter()
+            .collect();
+        for name in ["steps.dat", "values.dat", "calls.dat", "events.dat", "paths.dat", "funcs.dat"] {
+            assert!(!whole[name].is_empty(), "{name} is empty");
+        }
+
+        // The header is stored before there is a container to keep whole: its
+        // writes are those before the first one past block 0.
+        let first = writes.iter().position(|at| *at >= 4096).unwrap();
+        let blocks = writes[first..].iter().filter(|at| **at >= 4096).count();
+        let entries = writes.len() - first - blocks;
+        assert!(blocks > 100 && entries > 100, "{blocks} writes of blocks, {entries} of entries");
+        let mut bad = Vec::new();
+        for (n, at) in writes.iter().enumerate().skip(first) {
+            let store = FailsOnce::default();
+            store.0.lock().unwrap().fail_at = Some(n);
+            let finished = record_into(&store);
+            let s = store.0.lock().unwrap();
+            let now = s.bytes.get_ref();
+            let why = if s.when_failed.is_none() {
+                "the write was never reached".to_string()
+            } else if finished.is_ok() {
+                "the finish reported success".to_string()
+            } else if s.when_failed.as_ref() != Some(now) {
+                "the container changed after the failure".to_string()
+            } else {
+                match codetracer_ctfs::CtfsReader::from_bytes(now.clone()).and_then(|mut r| r.members()) {
+                    Err(e) => format!("the container does not read: {e}"),
+                    Ok(members) => members
+                        .iter()
+                        .filter(|(name, bytes)| !whole.get(name).is_some_and(|w| w.starts_with(bytes)))
+                        .map(|(name, _)| format!("{name} is not the start of the whole recording's"))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                }
+            };
+            if !why.is_empty() {
+                bad.push(format!("write {n} at byte {at}: {why}"));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "{} of {} failures:\n{}",
+            bad.len(),
+            writes.len() - first,
+            bad[..bad.len().min(8)].join("\n")
+        );
     }
 }

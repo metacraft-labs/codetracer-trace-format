@@ -172,6 +172,9 @@ pub struct CtfsWriter {
     files: Vec<OpenFile>,
     entries_offset: u64,
     compression: CompressionMethod,
+    /// The first write into the container that failed. Set once, never
+    /// cleared: see [`CtfsWriter::storing`].
+    failed: Option<(std::io::ErrorKind, String)>,
 }
 
 /// Compute the capacity of a single level in the chain.
@@ -289,7 +292,36 @@ impl CtfsWriter {
             files: Vec::new(),
             entries_offset,
             compression,
+            failed: None,
         })
+    }
+
+    /// Run `step`, which stores into the container, unless an earlier one
+    /// failed; remember the first failure.
+    ///
+    /// A write that fails ends the publication (`ctfs-container.md` §6,
+    /// "Durability", rule 7). After one, a member's `size` counts bytes that
+    /// may be nowhere, so its entry would publish data the container does not
+    /// hold, and the store may well take that entry: a disk that was full has
+    /// room again. So nothing more is stored, whatever the caller does with
+    /// the error, and the container stays readable up to its last good
+    /// publication. Every later call reports the first failure again.
+    fn storing<T>(&mut self, step: impl FnOnce(&mut Self) -> Result<T, CtfsError>) -> Result<T, CtfsError> {
+        if let Some((kind, first)) = &self.failed {
+            return Err(CtfsError::Io(std::io::Error::new(
+                *kind,
+                format!("an earlier write into the container failed, and nothing is stored after it: {first}"),
+            )));
+        }
+        let result = step(self);
+        if let Err(e) = &result {
+            let kind = match e {
+                CtfsError::Io(io) => io.kind(),
+                _ => std::io::ErrorKind::Other,
+            };
+            self.failed = Some((kind, e.to_string()));
+        }
+        result
     }
 
     /// Get the compression method for this container.
@@ -399,6 +431,7 @@ impl CtfsWriter {
             files,
             entries_offset,
             compression: header.compression,
+            failed: None,
         })
     }
 
@@ -437,7 +470,14 @@ impl CtfsWriter {
     /// Claims every block the appended bytes reach before returning, in file
     /// order — the mapping block first when this append takes the member past
     /// one block (`ctfs-container.md` §5, "Appending Data").
+    ///
+    /// After a failure the container takes nothing more: this and every other
+    /// call that stores returns the first failure from then on.
     pub fn write(&mut self, handle: FileHandle, data: &[u8]) -> Result<usize, CtfsError> {
+        self.storing(|w| w.write_inner(handle, data))
+    }
+
+    fn write_inner(&mut self, handle: FileHandle, data: &[u8]) -> Result<usize, CtfsError> {
         let bs = self.block_size as usize;
         let fi = handle.0;
         self.files[fi].buffer.extend_from_slice(data);
@@ -510,18 +550,21 @@ impl CtfsWriter {
         Ok(())
     }
 
-    /// Store file `fi`'s root entry: `MapBlock` before `Size`
-    /// (`ctfs-container.md` §6), then the name.
+    /// Store file `fi`'s root entry in the order of `ctfs-container.md` §6,
+    /// "Root Publication": the name, while a new entry's other words are
+    /// zero, then `MapBlock`, then `Size`. Wherever a failure or a crash
+    /// falls between them, the entry is one a reader accepts: an empty
+    /// member, or the one published before.
     fn write_entry(&mut self, fi: usize) -> Result<(), CtfsError> {
         let file = &self.files[fi];
         let entry_offset = self.entries_offset + (file.entry_index as u64) * FILE_ENTRY_SIZE as u64;
         let (size, map_block, name) = (file.size, file.layout.map_block(), file.name_encoded);
+        self.writer.seek(SeekFrom::Start(entry_offset + 16))?;
+        self.writer.write_all(&name.to_le_bytes())?;
         self.writer.seek(SeekFrom::Start(entry_offset + 8))?;
         self.writer.write_all(&map_block.to_le_bytes())?;
         self.writer.seek(SeekFrom::Start(entry_offset))?;
         self.writer.write_all(&size.to_le_bytes())?;
-        self.writer.seek(SeekFrom::Start(entry_offset + 16))?;
-        self.writer.write_all(&name.to_le_bytes())?;
         Ok(())
     }
 
@@ -679,8 +722,7 @@ impl CtfsWriter {
     pub fn sync_entry(&mut self, handle: FileHandle) -> Result<(), CtfsError> {
         self.write_pending(handle)?;
         self.publish_entry(handle)?;
-        self.writer.flush()?;
-        Ok(())
+        self.flush()
     }
 
     /// Write a member's partial last block to the store, without publishing
@@ -689,24 +731,26 @@ impl CtfsWriter {
     /// at once writes all their data before any entry that makes it visible
     /// (`ctfs-container.md` §6, "Durability").
     pub fn write_pending(&mut self, handle: FileHandle) -> Result<(), CtfsError> {
-        let file_idx = handle.0;
-        if let Some(block) = self.files[file_idx].pending_block {
-            let buffer = self.files[file_idx].buffer.clone();
-            self.write_block_data(block, &buffer)?;
-        }
-        Ok(())
+        self.storing(|w| {
+            let file = &w.files[handle.0];
+            if let Some(block) = file.pending_block {
+                let buffer = file.buffer.clone();
+                w.write_block_data(block, &buffer)?;
+            }
+            Ok(())
+        })
     }
 
     /// Store a member's root entry (`MapBlock`, then `Size`). Its data must
     /// already be in the store; see [`write_pending`](Self::write_pending).
+    /// Refused once a write failed.
     pub fn publish_entry(&mut self, handle: FileHandle) -> Result<(), CtfsError> {
-        self.write_entry(handle.0)
+        self.storing(|w| w.write_entry(handle.0))
     }
 
     /// Hand everything written so far to the operating system.
     pub fn flush(&mut self) -> Result<(), CtfsError> {
-        self.writer.flush()?;
-        Ok(())
+        self.storing(|w| Ok(w.writer.flush()?))
     }
 
     /// Add a file containing chunked compressed event data.
@@ -759,20 +803,23 @@ impl CtfsWriter {
     /// but not all of the four interning tables is refused
     /// ([`crate::interning_set`]): a file-backed one is still completed on
     /// disk, since its members are written already, and the refusal is what
-    /// the caller gets back.
+    /// the caller gets back. After a write that failed, no entry is written and
+    /// that failure is returned.
     fn close_inner(&mut self) -> Result<(), CtfsError> {
         let refusal = crate::interning_set::interning_set_refusal(|name| {
             encode_member_name(name).is_ok_and(|key| self.files.iter().any(|f| f.name_encoded == key))
         });
-        for i in 0..self.files.len() {
-            if let Some(block) = self.files[i].pending_block.take() {
-                let buffer = std::mem::take(&mut self.files[i].buffer);
-                self.write_block_data(block, &buffer)?;
-                self.files[i].data_block_count += 1;
+        self.storing(|w| {
+            for i in 0..w.files.len() {
+                if let Some(block) = w.files[i].pending_block.take() {
+                    let buffer = std::mem::take(&mut w.files[i].buffer);
+                    w.write_block_data(block, &buffer)?;
+                    w.files[i].data_block_count += 1;
+                }
+                w.write_entry(i)?;
             }
-            self.write_entry(i)?;
-        }
-        self.writer.flush()?;
+            Ok(w.writer.flush()?)
+        })?;
         match refusal {
             Some(refusal) => Err(CtfsError::PartialInterningTableSet(refusal)),
             None => Ok(()),

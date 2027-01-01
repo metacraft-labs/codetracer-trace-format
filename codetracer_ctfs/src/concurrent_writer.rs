@@ -78,6 +78,11 @@ pub struct FileWriter {
     /// writers must lay out the same blocks for the same byte stream.
     pending_block: Option<u64>,
     block_size: u32,
+    /// The first block of this member that could not be written. Set once,
+    /// never cleared: `size` then counts bytes that may be nowhere, so no
+    /// entry is written after it (`ctfs-container.md` §6, "Durability",
+    /// rule 7).
+    failed: Option<(std::io::ErrorKind, String)>,
 }
 
 /// Compute the capacity of a single level in the chain.
@@ -188,6 +193,7 @@ impl ConcurrentCtfsWriter {
             buffer: Vec::new(),
             pending_block: None,
             block_size: self.block_size,
+            failed: None,
         })
     }
 
@@ -236,9 +242,37 @@ struct MappingInsert<'a> {
 }
 
 impl FileWriter {
+    /// Run `step`, which writes blocks of this member, unless an earlier one
+    /// failed; remember the first failure, as `CtfsWriter` does.
+    fn storing<T>(&mut self, step: impl FnOnce(&mut Self) -> Result<T, CtfsError>) -> Result<T, CtfsError> {
+        if let Some((kind, first)) = &self.failed {
+            return Err(CtfsError::Io(std::io::Error::new(
+                *kind,
+                format!("an earlier write into this member failed, and nothing is stored after it: {first}"),
+            )));
+        }
+        let result = step(self);
+        if let Err(e) = &result {
+            let kind = match e {
+                CtfsError::Io(io) => io.kind(),
+                _ => std::io::ErrorKind::Other,
+            };
+            self.failed = Some((kind, e.to_string()));
+        }
+        result
+    }
+
     /// Write data to this file (appends to end), claiming every block the
     /// appended bytes reach.
+    ///
+    /// After a failure this member takes nothing more: `write` and `flush`
+    /// return the first failure from then on, and the member stays readable up
+    /// to its last good flush.
     pub fn write(&mut self, parent: &ConcurrentCtfsWriter, data: &[u8]) -> Result<usize, CtfsError> {
+        self.storing(|w| w.write_inner(parent, data))
+    }
+
+    fn write_inner(&mut self, parent: &ConcurrentCtfsWriter, data: &[u8]) -> Result<usize, CtfsError> {
         let bs = self.block_size as usize;
         self.buffer.extend_from_slice(data);
         self.size += data.len() as u64;
@@ -262,8 +296,12 @@ impl FileWriter {
     /// Publish the bytes written so far: the partial block's bytes, then the
     /// entry's `MapBlock`, then its `Size` (`ctfs-container.md` §6, "Writer
     /// Protocol"), so a reader that sees the new `Size` sees the layout that
-    /// holds it.
+    /// holds it. Refused once a write failed.
     pub fn flush(&mut self, parent: &ConcurrentCtfsWriter) -> Result<(), CtfsError> {
+        self.storing(|w| w.flush_inner(parent))
+    }
+
+    fn flush_inner(&mut self, parent: &ConcurrentCtfsWriter) -> Result<(), CtfsError> {
         if let Some(block) = self.pending_block {
             // Rewritten whole each time, so stale padding from an earlier
             // flush of the same block cannot survive under later bytes.
@@ -438,5 +476,66 @@ impl FileWriter {
         };
 
         self.navigate_and_insert(insert, target_block, level - 1, sub_idx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CtfsReader;
+
+    /// Distinct from block to block.
+    fn data(len: usize) -> Vec<u8> {
+        (0..len).map(|i| ((i / 8) >> (8 * (i % 8))) as u8 ^ 0x5a).collect()
+    }
+
+    /// The writer over the same file opened for reading only, so that every
+    /// write through it fails: one failing write between good ones.
+    fn refusing(path: &Path, w: &ConcurrentCtfsWriter) -> ConcurrentCtfsWriter {
+        ConcurrentCtfsWriter {
+            file: File::open(path).unwrap(),
+            block_size: w.block_size,
+            max_root_entries: w.max_root_entries,
+            allocator: AtomicBlockAllocator::new(w.allocator.allocate()),
+            file_entries: Mutex::new(Vec::new()),
+            entries_offset: w.entries_offset,
+        }
+    }
+
+    /// `good` bytes written and flushed, then `more` whose first block fails,
+    /// then the caller flushes and closes on a file that takes writes again.
+    /// Returns what the member holds and what each call returned.
+    fn after_a_failed_write(good: usize, more: usize) -> (Vec<u8>, [Result<(), CtfsError>; 3]) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.ct");
+        let all = data(good + more);
+        let w = ConcurrentCtfsWriter::create(&path, 1024, 31).unwrap();
+        let mut f = w.add_file("a.dat").unwrap();
+        f.write(&w, &all[..good]).unwrap();
+        f.flush(&w).unwrap();
+        let failed = f.write(&refusing(&path, &w), &all[good..]).map(|_| ());
+        let again = f.write(&w, b"x").map(|_| ());
+        let flushed = f.flush(&w);
+        Arc::try_unwrap(w).unwrap().close().unwrap();
+        let held = CtfsReader::open(&path).unwrap().read_file("a.dat").unwrap();
+        (held, [failed, again, flushed])
+    }
+
+    /// `ctfs-container.md` §6, "Durability", rule 7.
+    #[test]
+    fn after_a_failed_write_a_member_reads_up_to_its_last_flush() {
+        // The failing block is the partial one that fills, the level-1
+        // mapping block of a member that was direct, and a mapping pointer.
+        for (good, more) in [(3000, 100), (1024, 2000), (3072, 1024)] {
+            let (held, results) = after_a_failed_write(good, more);
+            for r in results {
+                assert!(r.is_err(), "{good} + {more}: a call after the failure succeeded");
+            }
+            assert!(
+                held == data(good),
+                "{good} + {more}: the member holds {} bytes, or other ones",
+                held.len()
+            );
+        }
     }
 }

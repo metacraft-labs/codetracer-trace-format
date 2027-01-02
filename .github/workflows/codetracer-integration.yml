@@ -184,12 +184,3 @@ jobs:
             fi
             echo "WASM flow integration test passed!"
           '
-
-      - name: Upload test logs
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: codetracer-integration-logs
-          path: ${{ env.SIBLINGS }}/codetracer/target/
-          retention-days: 14
-          if-no-files-found: ignore
